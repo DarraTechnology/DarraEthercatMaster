@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 chcp 65001 >nul
 title Darra EtherCAT 状态恢复
 echo ============================================================

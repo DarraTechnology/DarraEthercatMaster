@@ -1,0 +1,12 @@
+把实测导出的唯一 config.deni 放在本目录。
+
+双击 HCFA_X3E_QuarterTurn.exe 只需要：
+1. 本目录只有一个 .deni（本目录没有时也用 exe 同目录的 .deni；找到多个只认唯一的 config.dc.deni，否则拒绝猜测）
+2. 现场机器上官方安装器已装好 DarraRT_Eth 驱动并绑好网卡
+
+不要准备 Darra.Core.dll.sha256 / DarraRT_Eth.sys.sha256：这两份 sidecar 只给 --hil-auto 以及带 SHA 参数的 --gui 验收流程绑定「这一批 Core.dll + 已装驱动」，不是双击演示步骤。
+
+GUI 只走 DC SYNC0。源 DENI 是 FreeRun（DistributedClocks disabled）时，程序按 MasterConfig CycleTime 在本目录生成 config.dc.deni 再用；生成不了会明确报错，不会猜周期。
+失败会弹窗并打开只读窗口，不再静默闪退。失败原因还会写到 %LocalAppData%\DarraEtherCAT\HCFA_X3E_QuarterTurn\logs\startup_last_error.txt。
+
+ESI XML 不能替代 config.deni。本案例不会伪造 DENI，也不会猜网卡或哈希。

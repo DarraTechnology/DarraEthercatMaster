@@ -1,0 +1,125 @@
+{
+  "format": "robot_tool_changer.v1",
+  "deni": "EtherCATRestore/config.deni",
+  "nic": "",
+  "armSlaves": [1, 2, 3, 4, 5, 6],
+  "amplitudeCounts": 2000,
+  "minPositionCounts": [-4000, -4000, -4000, -4000, -4000, -4000],
+  "maxPositionCounts": [4000, 4000, 4000, 4000, 4000, 4000],
+  "frequencyHz": 0.1,
+  "rampSeconds": 2.0,
+  "followingErrorLimitCounts": 2000,
+  "supervisorPeriodMs": 100,
+  "autoRescan": true,
+  "autoRescanIntervalMs": 1000,
+  "slots": [
+    { "slot": 1, "slave": 7,  "alias": 1001, "registration": "hotconnect" },
+    { "slot": 2, "slave": 8,  "alias": 1002, "registration": "hotconnect" },
+    { "slot": 3, "slave": 9,  "alias": 1003, "registration": "hotconnect" },
+    { "slot": 4, "slave": 10, "alias": 1004, "registration": "hotconnect" }
+  ],
+  "modules": [
+    {
+      "kind": "Gripper",
+      "vendorId": "0x0000D4A2",
+      "productCode": "0x00001001",
+      "minRevision": "0x00000100",
+      "inputBytes": 2,
+      "outputBytes": 2,
+      "inputs": [
+        { "name": "grip_ok", "offset": 0, "type": "u8" },
+        { "name": "part_present", "offset": 1, "type": "u8" }
+      ],
+      "outputs": [
+        { "name": "open", "offset": 0, "type": "u8", "safeValue": "0" },
+        { "name": "close", "offset": 1, "type": "u8", "safeValue": "0" }
+      ],
+      "sdoConfig": [
+        {
+          "index": "0x8000",
+          "subIndex": 1,
+          "value": "01",
+          "description": "掉电保持夹紧（0=松开 1=保持）",
+          "required": true
+        }
+      ]
+    },
+    {
+      "kind": "Vacuum",
+      "vendorId": "0x0000D4A2",
+      "productCode": "0x00001002",
+      "minRevision": "0x00000100",
+      "inputBytes": 2,
+      "outputBytes": 1,
+      "inputs": [
+        { "name": "vacuum_ok", "offset": 0, "type": "u8" },
+        { "name": "part_present", "offset": 1, "type": "u8" }
+      ],
+      "outputs": [
+        { "name": "vacuum_on", "offset": 0, "type": "u8", "safeValue": "0" }
+      ],
+      "sdoConfig": [
+        {
+          "index": "0x8010",
+          "subIndex": 1,
+          "value": "0A",
+          "description": "真空度阈值（0.1 kPa 为单位）",
+          "required": true
+        }
+      ]
+    },
+    {
+      "kind": "ForceSensor",
+      "vendorId": "0x0000D4A2",
+      "productCode": "0x00001003",
+      "minRevision": "0x00000100",
+      "inputBytes": 8,
+      "outputBytes": 2,
+      "inputs": [
+        { "name": "fz", "offset": 0, "type": "i16" },
+        { "name": "fx", "offset": 2, "type": "i16" },
+        { "name": "fy", "offset": 4, "type": "i16" },
+        { "name": "status", "offset": 6, "type": "u8" }
+      ],
+      "outputs": [
+        { "name": "zero", "offset": 0, "type": "u8", "safeValue": "0" },
+        { "name": "filter", "offset": 1, "type": "u8", "safeValue": "1" }
+      ],
+      "sdoConfig": [
+        {
+          "index": "0x8020",
+          "subIndex": 1,
+          "value": "02",
+          "description": "数字滤波档位",
+          "required": false
+        }
+      ]
+    },
+    {
+      "kind": "Welding",
+      "vendorId": "0x0000D4A2",
+      "productCode": "0x00001004",
+      "minRevision": "0x00000100",
+      "inputBytes": 2,
+      "outputBytes": 4,
+      "inputs": [
+        { "name": "arc_ok", "offset": 0, "type": "u8" },
+        { "name": "wire_feed_ok", "offset": 1, "type": "u8" }
+      ],
+      "outputs": [
+        { "name": "arc_start", "offset": 0, "type": "u8", "safeValue": "0" },
+        { "name": "wire_feed", "offset": 1, "type": "u8", "safeValue": "0" },
+        { "name": "current", "offset": 2, "type": "u16", "safeValue": "0" }
+      ],
+      "sdoConfig": [
+        {
+          "index": "0x8030",
+          "subIndex": 1,
+          "value": "64 00",
+          "description": "焊接电流上限（0x0064 = 100 A）",
+          "required": true
+        }
+      ]
+    }
+  ]
+}

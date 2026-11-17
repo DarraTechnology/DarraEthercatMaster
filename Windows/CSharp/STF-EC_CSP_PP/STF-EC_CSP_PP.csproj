@@ -13,7 +13,7 @@
     <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
     <FileAlignment>512</FileAlignment>
   </PropertyGroup>
-  <!-- x64 閰嶇疆 -->
+  <!-- x64 配置 -->
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|x64' ">
     <PlatformTarget>x64</PlatformTarget>
     <DebugSymbols>true</DebugSymbols>
@@ -36,7 +36,7 @@
     <WarningLevel>4</WarningLevel>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
-  <!-- AnyCPU 閰嶇疆 (缁熶竴鎸囧悜 x64 native DLL) -->
+  <!-- AnyCPU 配置 (统一指向 x64 native DLL) -->
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
     <PlatformTarget>x64</PlatformTarget>
     <DebugSymbols>true</DebugSymbols>
@@ -77,17 +77,25 @@
     </Compile>
     <Compile Include="Program.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
+    <Compile Include="Ui\CardPanel.cs" />
+    <Compile Include="Ui\UiStyles.cs" />
+    <Compile Include="Ui\MainForm.Layout.cs">
+      <DependentUpon>MainForm.cs</DependentUpon>
+    </Compile>
+    <Compile Include="Ui\MainForm.Audit.cs">
+      <DependentUpon>MainForm.cs</DependentUpon>
+    </Compile>
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="MainForm.resx">
       <DependentUpon>MainForm.cs</DependentUpon>
     </EmbeddedResource>
   </ItemGroup>
-  <!-- SDK: NuGet.org 鍦ㄧ嚎鍖?Darra.EtherCAT (鍚?native Darra.Core.dll) -->
+  <!-- SDK: NuGet.org 在线包 Darra.EtherCAT (含 native Darra.Core.dll) -->
   <ItemGroup>
-    <PackageReference Include="Darra.EtherCAT.Master" Version="2.9.140" />
+    <PackageReference Include="Darra.EtherCAT.Master" Version="2.13.16" />
   </ItemGroup>
-  <!-- EtherCATRestore 瀵煎嚭椤圭洰 (鍗曚竴閰嶇疆, STF-EC 榛樿 PDO 宸插惈 CSP/PP 鍏ㄩ儴瀵硅薄) - 閫氶厤绗﹁嚜鍔ㄥ寘鍚? 鎺掗櫎 obj/bin -->
+  <!-- EtherCATRestore 导出项目 (单一配置, STF-EC 默认 PDO 已含 CSP/PP 全部对象) - 通配符自动包含, 排除 obj/bin -->
   <ItemGroup>
     <None Include="EtherCATRestore\**\*.*" Exclude="EtherCATRestore\**\obj\**;EtherCATRestore\**\bin\**">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

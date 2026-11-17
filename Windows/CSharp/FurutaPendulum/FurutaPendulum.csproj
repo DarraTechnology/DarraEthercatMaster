@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk.WindowsDesktop">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RootNamespace>FurutaPendulum</RootNamespace>
+    <AssemblyName>FurutaPendulum</AssemblyName>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <!-- net472 exe 在 Windows 上会被 SDK 推断成 RuntimeIdentifier=win7-x64，与
+         Darra.EtherCAT.Master 的 win-x64 合同不符（构建前硬失败）。显式钉死 win-x64
+         既过合同校验，也是包内 runtimes\win-x64 原生载荷解析的前提。 -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <OutputPath>bin\x64\$(Configuration)\$(TargetFramework)\</OutputPath>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <!-- 版本口径唯一：<Version> / <AssemblyVersion> / <FileVersion> 与下面的 PackageReference
+         同源，四处一起改。2.13.14 = 本案例实际链接的 DarraEtherCAT 程序集版本（强命名 2.13.14.0），
+         仓内「本地NuGet源」也带着这个版本；只改 PE 版本不改包版本，exe 的 FileVersion 就会
+         谎报成它没有链接的 SDK 版本。
+         2.13.14 的托管层比 2.13.9 新，但本案例配套的原生 Darra.Core.dll 仍是台架在用的那一颗
+         （本地源里该包的原生载荷与 2.13.9 包同源同 SHA256），换 SDK 不换 Core。
+         本案例暂不随 version/sync-versions.ps1 自动同步（见该脚本 [4b] 的「案例版本例外」）；
+         台架成套换到新的 Core/sys 对并换好 SDK 后，删掉例外项再跑一次同步即可纳入。 -->
+    <Version>2.13.14</Version>
+    <AssemblyVersion>2.13.14.0</AssemblyVersion>
+    <FileVersion>2.13.14.0</FileVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationHighDpiMode>DpiUnaware</ApplicationHighDpiMode>
+    <IsPackable>false</IsPackable>
+    <IsPublishable>false</IsPublishable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Darra.EtherCAT.Master" Version="2.13.14" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Update="EtherCATRestore\放置GUI导出的config.deni到这里.txt">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
+    </None>
+    <None Update="EtherCATRestore\**\*.deni">
+      <CopyToOutputDirectory>Never</CopyToOutputDirectory>
+      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
+</Project>

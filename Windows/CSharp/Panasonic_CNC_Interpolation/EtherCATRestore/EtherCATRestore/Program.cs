@@ -74,8 +74,8 @@ namespace EtherCATRestore
                     Console.WriteLine($"[状态] 主站: {e.OldState} → {e.NewState}");
                 master.Events.SlaveStateChanged += (masterIdx, slaveIdx, oldState, newState) =>
                     Console.WriteLine($"[状态] 从站{slaveIdx}: {oldState} → {newState}");
-                master.Events.EmergencyEvent += (masterIdx, slaveIdx, code, reg, b1, w1, w2) =>
-                    Console.WriteLine($"[紧急] 从站{slaveIdx} 错误码: 0x{code:X4} 寄存器: 0x{reg:X4}");
+                master.Events.EmergencyEventDetailed += (s, e) =>
+                    Console.WriteLine($"[紧急] 从站{e.SlaveIndex} 错误码: 0x{e.ErrorCode:X4} 寄存器: 0x{e.ErrorReg:X4}");
                 master.Events.SlaveOffline += (slaveIdx) =>
                     Console.WriteLine($"[离线] 从站{slaveIdx} 已断开");
                 master.Events.SlaveOnline += (slaveIdx) =>
@@ -103,23 +103,31 @@ namespace EtherCATRestore
                 // PDO 读写循环 (逐轴) — ref 引用指向共享内存, 每次循环按从站索引获取
                 int n = master.SlaveCount;
                 Console.WriteLine($"进入 PDO 循环, 共 {n} 轴 (Ctrl+C 退出)...\n");
-                int tick = 0;
+                // 每秒打印一次各轴状态字 / 错误码 / 实际位置 (只读, 不驱动电机)
                 while (running)
                 {
-                    // 每秒打印一次各轴状态字 / 错误码 / 实际位置 (只读, 不驱动电机)
-                    if (++tick >= 1000)
+                    for (int i = 0; i < n; i++)
                     {
-                        tick = 0;
-                        for (int i = 0; i < n; i++)
+                        // 掉站期间 I 区保留的是掉站前最后一帧: InputsMapping 会抛 PdoInputStaleException。
+                        // 单轴离线只影响该行打印, 不能让整个状态循环退出 (否则一台掉站就看不到其它轴)。
+                        try
                         {
                             ref readonly var input = ref master.Slaves[i].PDO.InputsMapping<PA_Input>();
                             Console.WriteLine($"  轴{i + 1}: SW=0x{input.StatusWord:X4} Err=0x{input.ErrorCode:X4} Pos={input.PositionActualValue}");
+                        }
+                        catch (PdoInputStaleException)
+                        {
+                            Console.WriteLine($"  轴{i + 1}: 已离线 (输入帧陈旧, 不显示掉站前最后一帧)");
+                        }
+                        catch (InvalidOperationException ex)
+                        {
+                            Console.WriteLine($"  轴{i + 1}: 输入映像不可用 ({ex.Message})");
                         }
                     }
                     // 示例: 驱动某轴 (按 CiA402 状态机递推 ControlWord 0x06->0x07->0x0F)
                     // ref var output = ref master.Slaves[0].PDO.OutputsMapping<PA_Output>();
                     // output.ControlWord = 0x0F; output.ModesOfOperation = 8; output.TargetPosition = ...;
-                    Thread.Sleep(1);
+                    Thread.Sleep(1000);   // 状态打印 1 Hz; Ctrl+C 在 1s 内响应
                 }
             }
             catch (Exception ex)

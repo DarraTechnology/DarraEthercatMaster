@@ -1,8 +1,8 @@
 // Darra EtherCAT Master C# 调用案例 (STF-EC 多轴步进 状态恢复)
-// 主站状态: OP  从站数量: 由 config.deni 决定 (随附配置含 5 个 STF-EC)
+// 主站状态: OP  从站数量: 由 config.deni 决定 (扫描到几台就是几轴)
 //
 // 本程序加载 config.deni 把全部 STF-EC 从站恢复到 OP 状态, 逐轴最小 PDO 循环示例。
-// config.deni 需用主站 GUI 扫描真实 STF-EC 从站后导出, 放在本目录 (见同目录说明文件)。
+// config.deni 不随仓库提供, 必须用主站 GUI 扫描真实 STF-EC 从站后导出, 放在本目录 (见同目录说明文件)。
 
 using System;
 using System.IO;
@@ -60,7 +60,9 @@ namespace EtherCATRestore
             try
             {
                 // 从命令行参数或默认路径加载 DENI 配置
-                string deniPath = args.Length > 0 ? args[0] : "config.deni";
+                // 默认 = exe 同目录 (csproj 会把 config.deni 复制到输出目录); 用「相对当前工作目录」会在
+                //   dotnet run / 从别的目录启动时找不到文件。
+                string deniPath = args.Length > 0 ? args[0] : Path.Combine(AppContext.BaseDirectory, "config.deni");
                 if (!File.Exists(deniPath))
                     throw new FileNotFoundException($"配置文件不存在: {deniPath} (请用主站 GUI 扫描 STF-EC 后导出 config.deni 放到本目录)");
 
@@ -74,7 +76,7 @@ namespace EtherCATRestore
                     .EnableAutoStartup()
                     .Build();
                 if (!result.Success) throw new Exception($"主站初始化失败: {result.Message}");
-                master = result;
+                master = result.Master ?? throw new Exception("主站初始化返回成功但没有 Master 实例");
                 Console.WriteLine($"主站初始化完成, 从站数量: {master.SlaveCount}");
 
                 // ── 事件注册 (在状态转换前注册，确保捕获转换过程中的事件) ──
@@ -82,8 +84,8 @@ namespace EtherCATRestore
                     Console.WriteLine($"[状态] 主站: {e.OldState} → {e.NewState}");
                 master.Events.SlaveStateChanged += (masterIdx, slaveIdx, oldState, newState) =>
                     Console.WriteLine($"[状态] 从站{slaveIdx}: {oldState} → {newState}");
-                master.Events.EmergencyEvent += (masterIdx, slaveIdx, code, reg, b1, w1, w2) =>
-                    Console.WriteLine($"[紧急] 从站{slaveIdx} 错误码: 0x{code:X4} 寄存器: 0x{reg:X4}");
+                master.Events.EmergencyEventDetailed += (s, e) =>
+                    Console.WriteLine($"[紧急] 从站{e.SlaveIndex} 错误码: 0x{e.ErrorCode:X4} 寄存器: 0x{e.ErrorReg:X4}");
                 master.Events.SlaveOffline += (slaveIdx) =>
                     Console.WriteLine($"[离线] 从站{slaveIdx} 已断开");
                 master.Events.SlaveOnline += (slaveIdx) =>
@@ -91,12 +93,16 @@ namespace EtherCATRestore
                 master.Events.PDOFrameLoss += (masterIdx, group, consecutive, total) =>
                     Console.WriteLine($"[丢帧] 组{group} 连续丢帧: {consecutive}, 累计: {total}");
 
-                // ── 日志监听 ──
+                // ── 日志监听 (只打印新增条目, 不重复刷全量) ──
                 DarraEtherCAT.Logs.SetFilter(LogCategory.Error, LogCategory.Warning, LogCategory.Message);
+                int logCursor = DarraEtherCAT.Logs.Count;
                 DarraEtherCAT.Logs.Updated += () =>
                 {
-                    foreach (var entry in DarraEtherCAT.Logs)
-                        Console.WriteLine($"[日志] {entry}");
+                    int total = DarraEtherCAT.Logs.Count;
+                    if (logCursor > total) logCursor = 0;   // 底层环形缓冲重置过
+                    for (int i = logCursor; i < total; i++)
+                        Console.WriteLine($"[日志] {DarraEtherCAT.Logs[i]}");
+                    logCursor = total;
                 };
 
                 // ── 状态转换 (DENI 中的启动参数在状态转换时自动应用) ──
@@ -111,17 +117,32 @@ namespace EtherCATRestore
                 // PDO 读写循环 (逐轴) — ref 引用指向共享内存, 每次循环按从站索引获取
                 int n = master.SlaveCount;
                 Console.WriteLine($"进入 PDO 循环, 共 {n} 轴 (Ctrl+C 退出)...\n");
-                int tick = 0;
+                var sincePrint = System.Diagnostics.Stopwatch.StartNew();
                 while (running)
                 {
-                    // 每秒打印一次各轴状态字 / 错误码 / 实际位置 (只读, 不驱动电机)
-                    if (++tick >= 1000)
+                    // 每 1 秒打印一次各轴状态字 / 错误码 / 实际位置 (只读, 不驱动电机)。
+                    // 用 Stopwatch 计时, 不靠「Sleep(1) × 1000 次」凑 1 秒 (Sleep(1) 实际约 15.6ms)。
+                    if (sincePrint.ElapsedMilliseconds >= 1000)
                     {
-                        tick = 0;
+                        sincePrint.Restart();
                         for (int i = 0; i < n; i++)
                         {
-                            ref readonly var input = ref master.Slaves[i].PDO.InputsMapping<Slave1_InputPDO>();
-                            Console.WriteLine($"  轴{i + 1}: SW=0x{input.StatusWord:X4} Err=0x{input.ErrorCode:X4} Pos={input.PositionActualValue}");
+                            // 单轴掉线/映像陈旧只影响该轴这一行, 不中断其它轴的打印。
+                            try
+                            {
+                                var slave = master.Slaves[i];
+                                if (slave.IsLost) { Console.WriteLine($"  轴{i + 1}: 离线 (IsLost) — 输入映像为掉站前最后一帧, 不读"); continue; }
+                                ref readonly var input = ref slave.PDO.InputsMapping<Slave1_InputPDO>();
+                                Console.WriteLine($"  轴{i + 1}: SW=0x{input.StatusWord:X4} Err=0x{input.ErrorCode:X4} Pos={input.PositionActualValue}");
+                            }
+                            catch (PdoInputStaleException)
+                            {
+                                Console.WriteLine($"  轴{i + 1}: 输入映像陈旧 (从站离线), 不当作当前值");
+                            }
+                            catch (Exception ex)
+                            {
+                                Console.WriteLine($"  轴{i + 1}: 读取失败 {ex.GetType().Name}: {ex.Message}");
+                            }
                         }
                     }
                     // 示例: 驱动某轴 (按 CiA402 状态机递推 ControlWord 0x06->0x07->0x0F)

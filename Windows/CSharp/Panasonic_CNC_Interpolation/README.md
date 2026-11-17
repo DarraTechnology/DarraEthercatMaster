@@ -4,17 +4,20 @@
 多个伺服轴（X/Y/Z）联动，按 **G 代码** 描述的直线（G01）/ 圆弧（G02/G03）轨迹做 **CSP 周期同步位置插补**，
 内置 **梯形 / S 曲线速度规划** + **前瞻 Look-Ahead 拐角衔接**，并提供 **2D 路径预览**。
 
-> 设备型号 **松下 MINAS A6B**（Panasonic），PDO 用 ESI 默认映射（来源 ESI：`panasonic_minas-a6bf_v1_9_1_0_117_0.xml`）。
+> 设备型号 **松下 MINAS A6B**（Panasonic），PDO 用 ESI 默认映射（联调时使用厂商 ESI `panasonic_minas-a6bf_v1_9_1_0_117_0.xml`；**本仓未随附该文件**，需先从厂商获取并导入主站 GUI 的 ESI 目录，见 [COMMISSIONING.md](../../../COMMISSIONING.md) §3）。
 >
 > **部署 / 安装驱动 / 配置驱动 / 导出 config.deni / 校准（脉冲当量、软限位、方向、回零）完整流程见上级目录 [COMMISSIONING.md](../../../COMMISSIONING.md)。**
+>
+> **运行前提**：Windows x64 测试机或现场机（开发机只编译），.NET Framework 4.7.2 / x64，NuGet `Darra.EtherCAT.Master` **2.13.9**，官方安装器安装并绑定专用网卡，管理员权限运行。**主口接线**：PC 专用网卡 → 驱动 1 ECAT-IN（X2A）→ 驱动 1 ECAT-OUT（X2B）→ 驱动 2 ECAT-IN → …；本案例 DENI 只声明一张网卡，**不启用冗余**，主站副口留空。
 
 ---
 
 ## 一、什么是多轴轨迹插补
 
 CNC（数控）的核心是让多个进给轴 **协调运动**，使刀具中心沿编程轨迹（直线、圆弧）移动。
-本例用 **CSP（周期同步位置，Mode=8）**：主站每个 PDO 周期（1ms，DC Sync0）经插补算法算出轨迹上的下一个点，
-把该点的 X/Y/Z 坐标换算成各轴目标位置同时下发，从站做精插补。
+本例用 **CSP（周期同步位置，Mode=8）**：主站每个 PDO 周期（**1ms**，DC Sync0）经插补算法算出轨迹上的下一个点，
+把该点的 X/Y/Z 坐标换算成各轴目标位置同时下发，从站做精插补。连接时按 `master.LoopCycle` 硬性校验 **必须等于 1ms**，
+否则**拒绝运行**（插补 `DT = 0.001` 与加减速参数按 1ms 整定，不做静默换算）。
 
 ```
 轨迹弧长 s 每周期推进 Δs = v·dt  →  由 s 映射到几何 (直线/圆弧) 得 (x,y,z) mm
@@ -74,8 +77,26 @@ CNC 该有的限制本案例**全部可配并强制**（在「轴总览」表或
   Touch Probe 状态 `0x60B9` / Touch Probe1 位置 `0x60BA` / 跟随误差 `0x60F4` / 数字输入 `0x60FD`。
 - 连接时经 CoE 把 PDO 分配 **强制重映成单 PDO**（`0x1C12=0x1600` / `0x1C13=0x1A00`），并做 **PDO 尺寸自检**
   （驱动实测字节数 vs 结构体 `Marshal.SizeOf` = 9 / 23），防止映射错位。
-- 每个从站 `ConfigureDC(1000000)` 启用 **Sync0 = 1ms**（CSP 必须 DC）。
-- CiA 402 使能握手由 PDO 控制字驱动：`0x06 → 0x07 → 0x0F`（故障时 `0x80` 复位）。未使能 / 握手中 / 故障时目标位置恒等于实际位置（无跳变）。
+- **单位**：`0x607A` 目标位置与 `0x6064` 实际位置同为**位置单位（counts）**；界面 mm 值 = counts ÷ 脉冲/mm。脉冲/mm **不在界面手填**：连接时按 CiA402 实读 `0x608F:01`（编码器增量）/ `0x608F:02`（每转电机圈数）/ `0x6091:01`、`:02`（齿轮比）/ `0x6092:01`、`:02`（进给常数）换算 —— `counts/输出轴转 = (608F:01 / 608F:02) × (6091:01 / 6091:02)`，`mm/输出轴转 = 6092:01 / 6092:02`，`脉冲/mm = counts/输出轴转 ÷ mm/输出轴转`，与 `Ezi-SERVO2_CSP_PP` / `STF-EC_CSP_PP` 同一套公式。界面「脉冲 / mm」框只做只读回显；读失败 / 分母为 0 / 值不合理 = **CPR 未知**，该轴不做 mm 换算、运行前直接拒绝（只显示原始脉冲）。仅当显式勾选「手动覆盖」时，手填值才用于实读失败的轴并标注 `[手动覆盖]`（实读成功仍以实读为准）。
+- 每个从站在 `slave.HasDC` 为真时 `slave.ConfigureDC(master.LoopCycle)` 启用 **Sync0 = 总线周期**（参数单位 **ns**；本案例时基硬门要求该值 = `1000000`）；同时把 `0x10F1:02`（同步错误计数器上限）写为 `65535` 放宽非实时主站的偶发丢帧容限。无 DC 能力的从站只告警，CSP 会退化为 SM 事件同步，精度不再满足连续插补。
+- CiA 402 使能握手由 PDO 控制字驱动：`0x06 → 0x07 → 0x0F`，每步按 `0x6041` 实测状态推进（`(sw & 0x6F) == 0x27` = OperationEnabled）。**本案例的故障复位发 `0x0080`（bit7）**；标准做法是 bit7 上升沿且保持 bit2：先 `0x0006` 再 `0x0086`。只写 `0x0080` 会把 bit2 也清 0，部分驱动不认；换驱动器时按手册核对，必要时改 `MainForm.cs` 的复位字。未使能 / 握手中 / 故障时目标位置恒等于实际位置（无跳变）。
+
+## 伺服启动易错点 (CiA 402 / PDO / DENI)
+
+换任何 CiA 402 伺服从站时，先核对这三条，再谈插补：
+
+### DENI
+- `config.deni` **不可手工编辑**，必须用主站 GUI 扫描真实从站后导出。缺文件或拓扑不符会进不了 OP。
+- 导出时保持 ESI 默认 PDO：RxPDO `0x1600`（9 字节）/ TxPDO `0x1A00`（23 字节）。
+
+### PDO
+- 结构体字段顺序必须与 DENI 条目逐字节一致。连接时经 CoE 把 `0x1C12`/`0x1C13` 重映为单 PDO，并用字节数与结构体自检。
+- 连续轨迹 **只用 CSP (`0x6060=8`) + DC Sync0 = 总线周期（本案例时基硬门要求 1ms）**。PP 是点到点，不适合插补。
+- 实时控制走 `ProcessDataCyclicSync`，不要用 `while + Sleep` 自旋。
+
+### CiA 402
+- 控制字 `0x6040`：`0x06 → 0x07 → 0x0F`，每步按 `0x6041` 实测状态推进；**本案例故障复位发 `0x0080`**，若驱动器要求 bit2 保持 1，按标准改成 `0x0006 → 0x0086` 上升沿。状态字用掩码解析：`(sw & 0x6F) == 0x27` = OperationEnabled，`(sw & 0x6F) == 0x07` = QuickStopActive，`(sw & 0x4F) == 0x08` = Fault。连接后不自动使能；未使能时目标 = 实际。
+- WKC 实测小于期望 = 有从站没响应：报警并按 `IsLost` 定位，**不要**停 OP、不要改期望 WKC、不要去使能还在响应的轴。WKC=0 也不等于线缆断了。
 
 ---
 
@@ -83,14 +104,15 @@ CNC 该有的限制本案例**全部可配并强制**（在「轴总览」表或
 
 | API | 用途 |
 |------|------|
-| `new DarraEtherCAT().SetENI(path).EnableAutoStartup().Build()` | 流式初始化主站、扫描从站 |
+| `var r = new DarraEtherCAT().SetENI(path).EnableAutoStartup().Build()` | 流式初始化主站、扫描从站；`Build()` 返回 `BuildResult`（`Success` / `Message` / `Master`），案例用 `r.Master` 继续 |
 | `master.SetState(EcState.PreOp/SafeOp/OP)` | 状态机切换 |
 | `slave.CoE.SDOWrite(0x1C12/0x1C13, ...)` | PreOp 内重映 PDO 分配为单 PDO |
-| `slave.ConfigureDC(1000000)` | 启用 DC Sync0 = 1ms |
+| `slave.ConfigureDC(master.LoopCycle)` | 在 `slave.HasDC` 为真时启用 DC Sync0 = 总线周期（参数单位 **ns**；本案例时基硬门要求 = 1000000） |
+| `slave.CoE.SDORead(0x608F/0x6091/0x6092, …)` | 连接期实读位置单位，换算脉冲/mm（`0x608F` × `0x6091` = counts/转；`0x6092` = 进给常数），读不到即 CPR 未知 |
 | `slave.OutputsByteCount / InputsByteCount` | PDO 尺寸自检 |
-| `slave.PDO.InputsMapping<PA_Input>() / OutputsMapping<PA_Output>()` | ref 零拷贝读写 PDO |
+| `slave.PDO.InputsMapping<PA_Input>()` / `OutputsMapping<PA_Output>()` | 输入返回 `ref readonly` 只读 / 输出返回 `ref` 可写（零拷贝）；进 OP 后映射一次复用 |
 | `master.Events.ProcessDataCyclicSync` | **实时控制回调（随总线周期触发，严禁 while+Sleep 自旋）** |
-| `master.Events.*`（StateChanged / SlaveStateChanged / EmergencyEvent / SlaveOffline/Online / PDOFrameLoss / DCSyncLost / SlavePortLinkChanged / SlaveIdentityMismatch） | 事件诊断 |
+| `master.Events.*`（StateChanged / SlaveStateChanged / EmergencyEventDetailed / SlaveOffline/Online / PDOFrameLoss / DCSyncLost / SlavePortLinkChanged / SlaveIdentityMismatch） | 事件诊断 |
 | `slave.IsLost / State / ErrorCode / PrimaryLinkBroken / Diagnostics.DC` | 从站级诊断轮询 |
 | `master.LinkState`、`DarraEtherCAT.GetGroupExpectedWKC / GetGroupActualWKC` | 主站级链路 / WKC 诊断 |
 
@@ -134,14 +156,16 @@ G03 X.. Y.. I.. J.. F..  ; 逆时针 (CCW) 圆弧
 ## 八、操作步骤
 
 1. **连接**：点「连接」，等待状态变绿「已连接 (CSP 插补)」，总览表列出全部轴并自动指定 X/Y/Z。
-2. **改角色**（可选）：在总览表「角色」列双击下拉，重新指定哪个从站是 X / Y / Z（同一角色唯一）。
+2. **改角色**（可选）：在总览表「角色」列双击下拉，重新指定哪个从站是 X / Y / Z（同一角色唯一；**运行中锁定，需先 [停止]**）。
 3. **编 G 代码**：在 G 代码框输入，或点预设按钮（矩形 / 圆 / 圆角矩形 / 五角星）。右侧 2D 预览实时显示编程路径。
-4. **设参数**：进给 F、最大加速度、jerk、脉冲/mm（示例 838861，**务必按机械校准**）、速度剖面（梯形 / S 曲线）、前瞻拐角偏差 δ；在轴总览表为各轴设 **软限位（行程下限/上限 mm，下=上=0 不限）** 与 **最大速度(mm/s)**。
+4. **设参数**：进给 F、最大加速度、jerk、速度剖面（梯形 / S 曲线）、前瞻拐角偏差 δ；**脉冲/mm 由连接期驱动器实读回填（只读，0 = 未知，未知时拒绝运行；实读失败可显式勾选「手动覆盖」并填机械实测值，界面标注 `[手动覆盖]`）**；在轴总览表为各轴设 **软限位（行程下限/上限 mm，下=上=0 不限）** 与 **最大速度(mm/s)**。
 5. **设原点**：点「设原点」，把当前各轴实际位置记为程序坐标原点（轨迹相对此原点）。
 6. **使能**：点「使能」，各已分配轴进入 `OperationEnabled`。
 7. **运行**：点「运行」，开始沿轨迹插补；进度区显示当前段 / 总段、完成 %、当前合成进给；预览红点跟随刀位。
-8. **暂停 / 停止 / 急停**：「暂停」冻结推进（位置保持）；「停止」结束轨迹（仍使能）；「去使能 (急停)」立刻松轴。
+8. **暂停 / 停止 / 急停**：「暂停」冻结推进（位置保持）；「停止」结束轨迹（仍使能）；「去使能 (急停)」立刻松轴。急停 / 去使能**不改变程序零点**（只有 [设原点] 会重定零点），重新运行前请先确认当前位置与障碍物。
 9. **断开**：点「断开」安全停止并释放主站。
+
+> **安全底线**：本案例的「停止 / 去使能(急停)」只写控制字断输出，**不是安全回路**。硬接线急停、STO、正负限位、机械清场和碰撞检查必须独立有效；软限位只是程序坐标防御，不能替代硬限位。首次上电先空载、低速、小行程确认方向与急停。
 
 ---
 
@@ -150,14 +174,14 @@ G03 X.. Y.. I.. J.. F..  ; 逆时针 (CCW) 圆弧
 | 区域 | 内容 |
 |------|------|
 | 顶部 | 连接 / 断开 / 连接状态 / 轴数；模式固定为 CSP 插补 (Mode=8) |
-| 轴总览 | 每轴：轴号 / 地址 / **角色(X/Y/Z/禁用，可编辑)** / 驱动状态 / 状态字 / 实际位置(mm/脉冲) / 目标位置(mm) / 跟随误差 / 使能 / **行程下限(mm) / 行程上限(mm) / 最大速度(mm/s)（均可编辑）** |
+| 轴总览 | 每轴：轴号 / 地址 / **角色(X/Y/Z/禁用，可编辑)** / 驱动状态 / 状态字 / 实际位置(mm/脉冲，未知当量时只显示脉冲) / 目标位置 / 跟随误差 / 使能 / **行程下限(mm) / 行程上限(mm) / 最大速度(mm/s)（均可编辑）** / 脉冲/mm（实读回显） |
 | G 代码 | 多行 G 代码输入 + 预设按钮（矩形 / 圆 / 圆角矩形 / 五角星） |
-| 插补参数 | 进给 F、最大加速度、jerk、脉冲/mm、前瞻拐角偏差 δ、速度剖面（梯形 / S 曲线 单选） |
+| 插补参数 | 进给 F、最大加速度、jerk、脉冲/mm（实读回显 + [手动覆盖] 勾选）、前瞻拐角偏差 δ、速度剖面（梯形 / S 曲线 单选） |
 | 2D 路径预览 | 蓝=编程路径、红=实时刀位点、绿=原点，自动缩放路径包围盒 |
 | 控制 | 使能 / 去使能(急停) / 故障复位 / 设原点 / 运行 / 暂停 / 停止 + 进度 |
 | 日志 | 主站事件、状态切换、DLL 日志（异步刷新，不阻塞控制回调） |
 
-> 松下 A6 为 23 位编码器：一圈 = `PULSES_PER_REV = 8388608` 脉冲。位置以 mm 显示（按「脉冲/mm」换算）。
+> 位置单位（每圈 counts）**不写死**：连接时按 CiA402 实读 `0x608F`（编码器分辨率）× `0x6091`（齿轮比）得到 counts/输出轴转，再按 `0x6092` 进给常数换算出脉冲/mm（与 `Ezi-SERVO2_CSP_PP` / `STF-EC_CSP_PP` 同一套公式）。读不到 = CPR 未知，界面只显示原始脉冲并拒绝 mm 运行；不允许用「23 位编码器 = 8388608」之类的固定值兜底。
 
 ---
 
@@ -178,13 +202,14 @@ G03 X.. Y.. I.. J.. F..  ; 逆时针 (CCW) 圆弧
 - **主站掉OP**：主站掉出 OP → 故障。
 - **紧急码**：Emergency 事件（错误寄存器 bit4/5 = 故障，否则警告）。
 - **丢帧**：PDO 连续丢帧 ≥ 5 → 故障，否则警告。
-- **WKC短缺**：实测 WKC < 期望 → 报警并由 `IsLost` 逐轴定位。**铁律：不停 OP、不改期望值、不去使能正常轴**。
+- **WKC短缺**：实测 WKC < 期望 → 报警并由 `IsLost` 逐轴定位。不要停 OP、不要改期望 WKC、不要去使能还在响应的轴。
 - **身份不符**：接错型号 → 故障（组停）。
 
 ### 反应：组停 + 闭锁
 
-任一 **故障** 级报警 → **组停**：停轨迹 + **全轴去使能** + **闭锁**。
+任一 **故障** 级报警 → **组停**：停轨迹 + **全轴去使能**（目标钳到实际位置，控制字 `0x0000` Disable Voltage）+ **闭锁**。
 - 多轴插补是耦合运动，一轴停而其它继续跑会撕裂工件 / 刀具，故默认全停。
+- **掉站轴**：输入帧已是掉站前最后一帧（`InputsMapping` 会抛 `PdoInputStaleException`），该轴控制字强制 `0x0000`、目标**保持最后一次下发值**（不拿陈旧实际位置反算，防跳变）；且掉站轴不会中断同一拍里其它轴的去使能下发。
 - 闭锁期 **[运行] / [使能] 被拦**，必须 **[报警复位]**（要求全轴无驱动故障）才解锁。
 - **[去使能(急停)] 永远可用**；从站掉线恢复 **不自动重使能**（需人工 [故障复位] + [使能]）。
 
@@ -197,7 +222,7 @@ G03 X.. Y.. I.. J.. F..  ; 逆时针 (CCW) 圆弧
 
 ## 十一、线程模型与健壮性
 
-- **PDO 控制回调 `ProcessDataCyclicSync`（约 1ms）**：随总线周期触发，推进轨迹弧长 + 逐轴算目标位置下发 + 写状态快照 + 置报警 `volatile` 闩。
+- **PDO 控制回调 `ProcessDataCyclicSync`（约 1ms）**：随总线周期触发，推进轨迹弧长 + 逐轴算目标位置下发 + 写状态快照 + 置报警 `volatile` 闩。所有轴在**同一个回调**里同拍算完、同拍写出（不按轴拆线程 / 拆周期），X/Y/Z 的时间基就是总线周期。
   **严禁 `while + Thread.Sleep` 自旋控制。**
 - **StatusUpdateLoop（约 50ms 后台线程）**：经 `BeginInvoke` 刷新总览表 / 进度 / 预览 / 报警，`try/catch` 兜住 `ObjectDisposedException` / `InvalidOperationException`。
 - 规划（解析 + 前瞻 + 速度规划）在 UI 线程「运行」时一次性算好，放 `volatile MotionSegment[]` 供 PDO 线程只读；PDO 线程仅维护执行游标（段索引 / 段内弧长 / 当前速度）。
@@ -234,17 +259,29 @@ G03 X.. Y.. I.. J.. F..  ; 逆时针 (CCW) 圆弧
 
 ---
 
-## 十三、直接运行（下载即跑）
+## 十三、直接运行
 
-仓库已带编译产物，**无需装 VS / 编译**：
+**依赖**：Windows x64、.NET Framework 4.7.2；NuGet `Darra.EtherCAT.Master` **2.13.9**（含原生 `Darra.Core.dll`，编译时自动复制）。主站驱动与专用网卡绑定只走官方安装器的静默安装 / 卸载流程，不要手拷 `.sys` 或手工 `netcfg` 绑卡。用 VS 打开 `Panasonic_CNC_Interpolation.csproj`（平台 x64）编译，输出 `bin\Debug\Panasonic_CNC_Interpolation.exe`，以管理员权限运行。
 
-1. 下载 / 克隆仓库 → 进 `Windows/CSharp/Panasonic_CNC_Interpolation/bin/Debug/`。
+本仓 `bin\` / `obj\` 不入库（见 .gitignore），**clone 只有源码，必须先编译**；只有官方发布渠道的已编译包才带 `bin\Debug\`：
+
+1. 编译（或取官方发布包）→ 产物在 `Windows/CSharp/Panasonic_CNC_Interpolation/bin/Debug/`。
 2. **以管理员身份**运行 `Panasonic_CNC_Interpolation.exe`（裸以太网帧需提权）。
 3. 前提：已按 [COMMISSIONING.md](../../../COMMISSIONING.md) 装好主站驱动并绑定专用网卡。
 4. 把你用 GUI 扫描真实松下从站导出的 `config.deni` 放到 `bin/Debug/EtherCATRestore/config.deni`（没有它程序能开，但点「连接」会提示缺文件）。
 5. 「连接」→ 设参数 / 原点 → 使能 → 运行。
 
-> 想改源码后重编：用 VS 打开 `Panasonic_CNC_Interpolation.csproj`（平台 x64）编译；或命令行 MSBuild。
+> 想改源码后重编：用 Visual Studio 打开 `Panasonic_CNC_Interpolation.csproj`（平台 x64）编译；或命令行 MSBuild。
+>
+> **不要用 `dotnet build`**：本工程是老式 csproj（`ToolsVersion="4.0"`，没有 `Microsoft.Common.props` 导入），
+> `dotnet build` 会报 CS0246。必须用 Visual Studio 或 `MSBuild.exe` 并指定 x64：
+>
+> ```powershell
+> & "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe" `
+>   .\Panasonic_CNC_Interpolation.csproj /restore /p:Configuration=Debug /p:Platform=x64
+> ```
+>
+> MSBuild 路径按本机安装的 VS 版本调整；产物只有一份 `bin\Debug\`（Release 为 `bin\Release\`）。
 
 ---
 
@@ -256,13 +293,13 @@ G03 X.. Y.. I.. J.. F..  ; 逆时针 (CCW) 圆弧
 | **换不同型号伺服**（仍 CiA402/CSP） | 若该型号默认 PDO 与松下 9/23 不同：改 `MainForm.cs` 顶部 `PA_Output` / `PA_Input` 结构体，字段顺序按你从站的 PDO 条目逐字节对齐；或保持连接时的单 PDO 重映（`0x1C12=0x1600` / `0x1C13=0x1A00`）若你的从站也支持。连接有 **PDO 尺寸自检**，不符会报错告诉你实际字节数。 |
 | **换步进**（如 STF-EC） | 参考同库 `STF-EC_CSP_PP` 例子的 PDO（29/35）与重映，把结构体 / 重映换成步进的即可。 |
 | **改 X/Y/Z 对应哪个物理轴** | 运行时在「轴总览」表「角色」列下拉改，无需改代码。 |
-| **改脉冲当量（脉冲/mm）** | 界面「脉冲/mm」填机械实测值（校准见 [COMMISSIONING.md](../../../COMMISSIONING.md) §8.2）。 |
+| **改脉冲当量（脉冲/mm）** | 正常不用改：连接时由驱动器 `0x608F`/`0x6091`/`0x6092` 实读回填（只读）。驱动器未实现这些对象 / 机构非标时，勾选「手动覆盖」后填机械实测值（校准见 [COMMISSIONING.md](../../../COMMISSIONING.md) §8.2），界面标注 `[手动覆盖]`。 |
 | **改软限位 / 最大速度 / 加减速** | 界面直接改（轴表软限位 / 最大速度 + 参数区加速度 / jerk / 进给）。 |
-| **改 DC 周期** | 源码 `ConfigureDC(1000000)` 改纳秒数（默认 1ms）。 |
+| **改 DC 周期** | 本案例要求 **1ms 总线周期**（DENI `CycleTime = 1000000`），连接时在 PreOp 后按 `master.LoopCycle` 硬性校验，非 1ms 直接拒绝、不自动换算。`ConfigureDC` 已改用 `master.LoopCycle`（不再写死 1000000），但只改周期不够：`DT = 0.001` 同时进弧长/加速度/jerk 三处积分，圈数口径的 `FE_CONSEC_N` / `GRACE_CYCLES` 也按 1ms 拍数，换周期必须重新整定运动学常数。 |
 | **改控制逻辑** | 实时控制全在 `OnPdoCycle`（随总线周期触发）；规划在 `PlanLookAhead` / `AdvanceSpeed` / `ParseGcode`。改完用 VS / MSBuild 重编。 |
 
 > 改 PDO 结构体后务必让字段总字节 = 驱动实际 PDO 字节（连接日志会打印实测 输出/输入 字节数）。
 
 ---
 
-> 诊断提示（EtherCAT R0）：WKC=0 / 扫不到从站 ≠ 链路断。先看链路断 / 掉站报警定位真实断点，别先归因线缆。
+> 诊断提示：WKC=0 / 扫不到从站 ≠ 链路断。先看链路断 / 掉站报警定位真实断点，别先归因线缆。

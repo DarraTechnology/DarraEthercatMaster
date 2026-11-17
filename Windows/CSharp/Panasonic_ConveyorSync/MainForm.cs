@@ -15,14 +15,13 @@ using static DarraEtherCAT_Master.LogCategory;
 namespace Panasonic_ConveyorSync
 {
     // ==================== 松下 MINAS A6B 伺服 PDO (CiA 402) ====================
-    // 厂商: Panasonic; PDO 用 ESI 默认映射 (RxPDO 0x1600 / TxPDO 0x1A00)。
-    // RxPDO 0x1600 (输出, SM2) = 9 字节; TxPDO 0x1A00 (输入, SM3) = 23 字节。
-    // 字段顺序必须与 PDO 条目顺序逐字节一致, 不可调换。
-    //
-    // 本例 = 传送带多轴协调 / 主从同步 + 物料跟踪 演示, 永远 CSP (Mode=8)。
-    // 一根"虚拟主轴"(或选定从站的编码器) 每周期推进, 各从轴按各自"齿比 + 相位"跟随:
-    //   output.TargetPosition = a.Base + (int)Math.Round(masterPos * a.Ratio) + a.Phase
-    // 物料经传感器 (Touch Probe 0x60B8/0x60B9/0x60BA) 捕获主轴位置, 随带推进; 进入抓取区时触发飞行抓取。
+    // 通用伺服启动参考 (CiA 402 / PDO / DENI, 本例为松下 MINAS A6B 传送带主从同步):
+    // DENI: 不可手工编辑, 须主站 GUI 扫描真实从站后导出。导出时保持 ESI 默认 PDO (Rx 9 / Tx 23)。
+    // PDO:  Pack=1; 字段顺序必须与 DENI 条目逐字节一致。RxPDO 0x1600 = 9 字节, TxPDO 0x1A00 = 23 字节。
+    //       PreOp 经 CoE 把 0x1C12/0x1C13 重映为单 PDO, 并用字节数与结构体自检。
+    //       本例还依赖 Touch Probe (0x60B8/0x60B9/0x60BA) 与数字输入 0x60FD, 换型号时 PDO 须含这些对象。
+    // CiA402: 控制字 0x6040 走 0x06→0x07→0x0F, 故障复位 0x80; 连接后不自动使能; 未使能时目标=实际。
+    // 主从同步必须 CSP (0x6060=8) + DC Sync0 = 总线周期 (取自 master.LoopCycle, 不写死 1ms)。从轴目标 = Base + masterPos×齿比 + 相位。
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct PA_Output  // 9 字节 (RxPDO 0x1600)
@@ -55,7 +54,7 @@ namespace Panasonic_ConveyorSync
         掉站, 链路断, 主站掉OP, 紧急码, 丢帧, WKC短缺, 身份不符
     }
 
-    enum ZoneState { 未到, 在区, 已过 }
+    enum ZoneState { 未知, 未到, 在区, 已过 }
 
     sealed class AlarmEntry
     {
@@ -169,6 +168,11 @@ namespace Panasonic_ConveyorSync
         public volatile int Phase;          // 相位偏移 (脉冲)
         public int Base;                    // 启动同步时的实际位置基准 (PDO 线程写/读)
 
+        // 位置单位 (连接期按 CiA402 实读 0x608F / 0x6091 换算; 0 = 未知)
+        // 未知 → 该轴角度显示禁用、抓取区判定禁用, 仍可在脉冲域参与同步; 不拿 2^23 之类猜值兜底。
+        public double CountsPerRev;
+        public volatile bool CprKnown;
+
         // 快照 (PDO 写, UI 读)
         public volatile ushort SnapStatusWord;
         public volatile int SnapActualPosition;
@@ -189,7 +193,7 @@ namespace Panasonic_ConveyorSync
         public bool WasEligible;
         public int FollowErrConsec;
         public volatile int SnapFollowError;
-        public int FollowErrLimit = 100000;   // 松下 23 位编码器(8388608/圈), 默认 ≈4.3° 跟随误差阈值
+        public int FollowErrLimit = 100000;   // 跟随误差阈值 (脉冲); 角度含义按该轴实读 CPR 折算, 不假设 2^23
         public int PrevTarget;
 
         // —— 异常闩 (PDO 线程置, 50ms 消费侧据边沿 Raise/Clear) ——
@@ -229,9 +233,17 @@ namespace Panasonic_ConveyorSync
         // —— 主轴 (PDO 线程拥有 _masterPos; UI 经下列标志/字段交互) ——
         long _masterPos = 0;                    // 主轴位置 (脉冲)
         volatile bool _syncRunning = false;     // 是否自动同步推进
-        volatile int _masterStep = 1000;        // 每周期推进步长 (= 脉冲/秒 ÷ 1000)
+        volatile int _loopCycleNs = 0;          // 总线周期 (ns), 连接后取 master.LoopCycle; 0 = 未连接/未知 (不假设 1ms)
+        volatile int _masterStep = 0;           // 每周期推进步长 (脉冲/周期 = 脉冲/秒 × 总线周期秒)
         volatile bool _resyncRequested = false; // 请求重新快照各轴 Base + 主轴清零
         volatile int _jogMasterDir = 0;         // 主轴手动点动方向 +1/-1/0
+
+        // 主轴角度换算基准 (counts/转): 编码器模式 = 编码器轴实读值; 虚拟模式 = 抓取轴 (未选则首个有实读值的轴)。
+        // 0 = 未知 → 角度显示与抓取区判定禁用 (只做脉冲域同步), 绝不拿固定 2^23 猜值兜底。
+        // double 不能 volatile (CS0677): 与 _zoneFromDeg 同模式 — UI 线程低频整量写, PDO 线程先读
+        // volatile 的 _masterCprKnown 再读本值 (x64 对齐 double 读写在单次访问内是原子的)。
+        double _masterCpr;
+        volatile bool _masterCprKnown;
 
         // —— 编码器主轴模式 ——
         volatile bool _encoderMode = false;     // false=虚拟主轴, true=编码器主轴
@@ -271,12 +283,12 @@ namespace Panasonic_ConveyorSync
         private int _processedLogCount;
         private readonly object _logProcLock = new object();
 
-        const int PULSES_PER_REV = 8388608;     // 松下 A6 23 位编码器 (2^23), 角度换算用
-        const int JOG_MASTER_STEP = 4000;       // 主轴手动点动每周期步长 (脉冲)
+        // 角度换算不再用固定 2^23: 位置单位由连接期 CiA402 实读 (见 AxisController.CountsPerRev / _masterCpr)。
+        const int JOG_MASTER_PPS = 4000000;     // 主轴手动点动速度 (脉冲/秒), 每周期步长按 _loopCycleNs 换算
 
         // 轴总览表列索引
         const int COL_SEL = 0, COL_AXIS = 1, COL_ROLE = 2, COL_RATIO = 3, COL_PHASE = 4, COL_STATE = 5,
-                  COL_SW = 6, COL_ACTPOS = 7, COL_TGTPOS = 8, COL_VEL = 9, COL_ENABLED = 10;
+                  COL_SW = 6, COL_ACTPOS = 7, COL_TGTPOS = 8, COL_VEL = 9, COL_ENABLED = 10, COL_CPR = 11;
 
         // 物料表列索引
         const int PCOL_ID = 0, PCOL_SRC = 1, PCOL_CAP = 2, PCOL_TRACK = 3, PCOL_ZONE = 4;
@@ -289,10 +301,15 @@ namespace Panasonic_ConveyorSync
         // 报警表列索引
         const int ACOL_TIME = 0, ACOL_AXIS = 1, ACOL_SEV = 2, ACOL_TYPE = 3, ACOL_MSG = 4, ACOL_STATE = 5;
 
-        // 报警阈值 / 防误报参数
-        const int FE_CONSEC_N = 50;
-        const int GRACE_CYCLES = 200;
-        const int PDO_LOSS_FAULT = 5;
+        // 报警阈值 / 防误报参数。
+        // 防误报窗口按物理时间 (ms) 定义, 再按实际总线周期换算成周期数 —— 不再写死 "1ms 下 50 拍 / 200 拍",
+        // 换 2ms / 500µs 时物理时间不变。仅在连接后 (PDO 回调内) 使用; 周期未知时按最保守的 1 拍。
+        const int FOLLOW_ERR_DEBOUNCE_MS = 50;
+        const int GRACE_MS = 200;
+        const int PDO_LOSS_FAULT = 5;           // 50ms 轮询的连续次数 (时间域, 与总线周期无关)
+        int CyclesFromMs(int ms) => _loopCycleNs > 0 ? Math.Max(1, (int)((long)ms * 1000000L / _loopCycleNs)) : 1;
+        int FollowErrConsecCycles => CyclesFromMs(FOLLOW_ERR_DEBOUNCE_MS);
+        int GraceCycles => CyclesFromMs(GRACE_MS);
         int _wkcMissConsec = 0;
 
         public MainForm()
@@ -321,9 +338,9 @@ namespace Panasonic_ConveyorSync
             // 主轴源
             rbVirtual.CheckedChanged += MasterSource_Changed;
             rbEncoder.CheckedChanged += MasterSource_Changed;
-            cboEncoderAxis.SelectedIndexChanged += (s, e) => { if (cboEncoderAxis.SelectedIndex >= 0) _encoderAxisIndex = cboEncoderAxis.SelectedIndex; };
-            cboPickAxis.SelectedIndexChanged += (s, e) => _pickAxisIndex = cboPickAxis.SelectedIndex - 1;  // 0=(无) → -1
-            numMasterSpeed.ValueChanged += (s, e) => _masterStep = Math.Max(1, (int)(numMasterSpeed.Value / 1000m));
+            cboEncoderAxis.SelectedIndexChanged += (s, e) => { if (cboEncoderAxis.SelectedIndex >= 0) { _encoderAxisIndex = cboEncoderAxis.SelectedIndex; RefreshMasterCpr(); } };
+            cboPickAxis.SelectedIndexChanged += (s, e) => { _pickAxisIndex = cboPickAxis.SelectedIndex - 1; RefreshMasterCpr(); };  // 0=(无) → -1
+            numMasterSpeed.ValueChanged += (s, e) => _masterStep = MasterStepFromSpeed(numMasterSpeed.Value);
             numZoneFrom.ValueChanged += (s, e) => _zoneFromDeg = (double)numZoneFrom.Value;
             numZoneTo.ValueChanged += (s, e) => _zoneToDeg = (double)numZoneTo.Value;
 
@@ -396,10 +413,11 @@ namespace Panasonic_ConveyorSync
             AddTextCol(gridAxes, "相位(脉冲)", 90, false);   // 4 可编辑
             AddTextCol(gridAxes, "驱动状态", 140, true);     // 5
             AddTextCol(gridAxes, "状态字", 64, true);        // 6
-            AddTextCol(gridAxes, "实际位置(°)", 130, true);  // 7
-            AddTextCol(gridAxes, "目标位置(°)", 130, true);  // 8
+            AddTextCol(gridAxes, "实际位置(° / 脉冲)", 150, true);  // 7
+            AddTextCol(gridAxes, "目标位置(° / 脉冲)", 150, true);  // 8
             AddTextCol(gridAxes, "实际速度", 84, true);      // 9
             AddTextCol(gridAxes, "使能", 50, true);          // 10
+            AddTextCol(gridAxes, "CPR (计数/转)", 112, true); // 11 只读回显: 驱动器 0x608F/0x6091 实读
         }
 
         void InitProductGrid()
@@ -408,8 +426,8 @@ namespace Panasonic_ConveyorSync
             gridProducts.Columns.Clear();
             AddTextCol(gridProducts, "编号", 50, true);          // 0
             AddTextCol(gridProducts, "来源", 60, true);          // 1
-            AddTextCol(gridProducts, "捕获位置(°)", 100, true);  // 2
-            AddTextCol(gridProducts, "跟踪行程(°)", 100, true);  // 3
+            AddTextCol(gridProducts, "捕获位置(° / 脉冲)", 128, true);  // 2
+            AddTextCol(gridProducts, "跟踪行程(° / 脉冲)", 128, true);  // 3
             AddTextCol(gridProducts, "区域", 70, true);          // 4
         }
 
@@ -437,6 +455,9 @@ namespace Panasonic_ConveyorSync
                 row.Cells[COL_RATIO].Value = a.Ratio.ToString("F3", CultureInfo.InvariantCulture);
                 row.Cells[COL_PHASE].Value = a.Phase.ToString();
                 row.Cells[COL_STATE].Value = "---";
+                row.Cells[COL_CPR].Value = a.CprKnown
+                    ? a.CountsPerRev.ToString("F0", CultureInfo.InvariantCulture) + " (实读)"
+                    : "未知";
             }
         }
 
@@ -492,11 +513,15 @@ namespace Panasonic_ConveyorSync
         }
 
         // ==================== CiA 402 ====================
+        // 状态字 0x6041 用掩码 0x6F (运行态) / 0x4F (故障态) 解析, 不要拿原始整数当状态。
+        // SwitchOnDisabled 例外: 必须用 0x4F (bit6=1 且 bit0..3=0; bit5 在该态是 don't-care —
+        //   部分驱动回 bit5=1, 用 0x6F 会判成 Unknown → 不做 0x06 握手, 轴永远起不来)。
+        // 使能握手由 PDO 控制字驱动 (0x06→0x07→0x0F); 故障态先 0x80 再重新握手。未使能时目标=实际, 防跳变。
 
         static string ParseDriveState(ushort sw)
         {
             if ((sw & 0x4F) == 0x00) return "NotReadyToSwitchOn";
-            if ((sw & 0x6F) == 0x40) return "SwitchOnDisabled";
+            if ((sw & 0x4F) == 0x40) return "SwitchOnDisabled";   // bit5 不参与, 见上
             if ((sw & 0x6F) == 0x21) return "ReadyToSwitchOn";
             if ((sw & 0x6F) == 0x23) return "SwitchedOn";
             if ((sw & 0x6F) == 0x27) return "OperationEnabled";
@@ -507,22 +532,141 @@ namespace Panasonic_ConveyorSync
         }
 
         static bool IsOperationEnabled(ushort sw) => (sw & 0x6F) == 0x27;
-        static bool IsSwitchOnDisabled(ushort sw) => (sw & 0x6F) == 0x40;
+        static bool IsSwitchOnDisabled(ushort sw) => (sw & 0x4F) == 0x40;   // bit5 don't-care, 见上
         static bool IsReadyToSwitchOn(ushort sw) => (sw & 0x6F) == 0x21;
         static bool IsSwitchedOn(ushort sw) => (sw & 0x6F) == 0x23;
         static bool IsFault(ushort sw) => (sw & 0x4F) == 0x08;
 
         static bool IsCleanOP(EcState s) => ((int)s & 0x0F) == (int)EcState.OP && ((int)s & 0x10) == 0;
 
+        // DENI 易错点: 必须是 GUI 扫描真实从站后导出的 config.deni, 不可手工编辑。
+        // 换现场拓扑重新导出覆盖即可, 轴数会自动适配; 缺文件或 VID/PID/PDO 不符会进不了 OP。
         string GetDeniPath()
         {
             string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
             return Path.Combine(exeDir, "EtherCATRestore", "config.deni");
         }
+
+        // ==================== CiA402 位置单位 (CPR) 实读 ====================
+        // 与 Ezi-SERVO2_CSP_PP / STF-EC_CSP_PP 同一套公式:
+        //   counts/输出轴转 = (0x608F:01 编码器增量 / 0x608F:02 电机转数) × (0x6091:01 电机转数 / 0x6091:02 输出轴转数)
+        // 同时读 0x6092 进给常数留证据 (本案例是角度域, 只记录不参与换算; 换线性机构时才用它换算 mm)。
+        // 判据: 0x608F/0x6091 任一读失败或分母 0 或结果不在 [1, 1e8] (与 Ezi 同判据) → false = CPR 未知
+        //       (角度显示与抓取区判定禁用, 主从同步仍按脉冲域运行), 绝不回退到固定 2^23 猜值。
+        bool TryReadCountsPerRev(DarraEtherCAT.Slave slave, out double countsPerRev, out string detail)
+        {
+            countsPerRev = 0;
+            detail = "";
+            try
+            {
+                if (slave.CoE == null) { detail = "CoE 邮箱不可用"; return false; }
+
+                uint increments, encoderRevolutions, gearMotorRevolutions, gearShaftRevolutions;
+                string why;
+                if (!TryReadSdoUInt32(slave, 0x608F, 1, out increments, out why) ||
+                    !TryReadSdoUInt32(slave, 0x608F, 2, out encoderRevolutions, out why) ||
+                    !TryReadSdoUInt32(slave, 0x6091, 1, out gearMotorRevolutions, out why) ||
+                    !TryReadSdoUInt32(slave, 0x6091, 2, out gearShaftRevolutions, out why))
+                {
+                    detail = "位置单位实读失败: " + why;
+                    return false;
+                }
+
+                // 0x6092 进给常数只作证据: 角度换算 (counts/转) 不需要它; 读不到也不影响 CPR, 如实标注。
+                uint feed = 0, feedShaftRevolutions = 0;
+                string feedNote;
+                bool feedOk = TryReadSdoUInt32(slave, 0x6092, 1, out feed, out why);
+                if (feedOk) feedOk = TryReadSdoUInt32(slave, 0x6092, 2, out feedShaftRevolutions, out why);
+                if (feedOk) feedNote = "0x6092=" + feed + "/" + feedShaftRevolutions;
+                else feedNote = "0x6092 未读到(" + why + ", 角度换算不需要)";
+
+                if (encoderRevolutions == 0 || gearMotorRevolutions == 0 || gearShaftRevolutions == 0)
+                {
+                    detail = "分母为 0 (608F:02=" + encoderRevolutions + ", 6091:01=" + gearMotorRevolutions +
+                             ", 6091:02=" + gearShaftRevolutions + ")";
+                    return false;
+                }
+                if (increments == 0)
+                {
+                    detail = "0x608F:01 编码器增量为 0";
+                    return false;
+                }
+
+                double perRev = (double)increments / encoderRevolutions * gearMotorRevolutions / gearShaftRevolutions;
+                string evidence = "0x608F=" + increments + "/" + encoderRevolutions +
+                                  ", 0x6091=" + gearMotorRevolutions + "/" + gearShaftRevolutions +
+                                  ", " + feedNote +
+                                  " → " + perRev.ToString("F1", CultureInfo.InvariantCulture) + " counts/转";
+                if (double.IsNaN(perRev) || double.IsInfinity(perRev) || perRev < 1 || perRev > 100000000)
+                {
+                    detail = evidence + " — counts/转 不合理";
+                    return false;
+                }
+
+                countsPerRev = perRev;
+                detail = evidence;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                detail = ex.GetType().Name + ": " + ex.Message;
+                return false;
+            }
+        }
+
+        // 读一个 UINT32 SDO 子项; 失败时 why 带 索引/子索引 + abort 码 + wkc, 现场可区分
+        // "对象不存在(0x06020000)" 与 "通信丢响应"; 长度不足 4 字节同样视为未知 (不猜值)。
+        static bool TryReadSdoUInt32(DarraEtherCAT.Slave slave, ushort index, byte sub, out uint value, out string why)
+        {
+            value = 0;
+            why = "";
+            try
+            {
+                byte[] data = slave.CoE.SDORead(index, sub, out SdoReadResult r, false);
+                if (data == null || data.Length < 4)
+                {
+                    why = "0x" + index.ToString("X4") + ":" + sub.ToString("X2") + " " + r;
+                    return false;
+                }
+                value = BitConverter.ToUInt32(data, 0);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                why = "0x" + index.ToString("X4") + ":" + sub.ToString("X2") + " " + ex.GetType().Name + ": " + ex.Message;
+                return false;
+            }
+        }
+
+        // 主轴角度换算基准: 编码器模式取编码器轴实读 CPR; 虚拟模式取抓取轴 (未选则首个有实读值的轴)。
+        // 未知 → _masterCprKnown=false: 角度显示/抓取区判定禁用, 主从同步仍按脉冲域运行 (不臆造 2^23)。
+        void RefreshMasterCpr()
+        {
+            var arr = axes;
+            int prefer = _encoderMode ? _encoderAxisIndex : _pickAxisIndex;
+            double cpr = 0;
+            if (arr != null && arr.Length > 0)
+            {
+                if (prefer >= 0 && prefer < arr.Length && arr[prefer].CprKnown && arr[prefer].CountsPerRev > 0)
+                    cpr = arr[prefer].CountsPerRev;
+                if (cpr <= 0)
+                    foreach (var a in arr)
+                        if (a.CprKnown && a.CountsPerRev > 0) { cpr = a.CountsPerRev; break; }
+            }
+            _masterCpr = cpr;
+            _masterCprKnown = cpr > 0;
+            Log(_masterCprKnown
+                ? "主轴角度换算基准: " + cpr.ToString("F0", CultureInfo.InvariantCulture) + " 计数/转 (驱动器实读 CPR)"
+                : "主轴角度换算基准未知 (无轴实读 CPR) — 角度显示与抓取区判定禁用, 只做脉冲域同步");
+        }
         // ==================== 连接 ====================
 
         async void btnConnect_Click(object sender, EventArgs e)
         {
+            // 幂等: 已连接时不再新建主站 —— 按钮正常是禁用的, 这里挡住自动化 / AI 接口重复触发,
+            // 避免同一 master 上 ProcessDataCyclicSync 与本窗体的各事件被双订阅。
+            if (master != null) { Log("已连接, 请先 [断开] 再重新连接"); return; }
+
             string deniPath = GetDeniPath();
             if (!File.Exists(deniPath))
             {
@@ -538,6 +682,8 @@ namespace Panasonic_ConveyorSync
             DarraEtherCAT newMaster = null;
             string errorMsg = null;
             int slaveCount = 0;
+            int connectedLoopNs = 0;                 // 连接期从 master.LoopCycle 读到的总线周期 (ns)
+            double[] cprByAxis = null;               // 连接期实读的 CPR (counts/输出轴转), 0 = 未知
 
             _connectCts = new CancellationTokenSource();
             var ct = _connectCts.Token;
@@ -566,7 +712,25 @@ namespace Panasonic_ConveyorSync
                     if (!newMaster.SetState(EcState.PreOp)) { errorMsg = "PreOp 失败"; return false; }
                     if (ct.IsCancellationRequested) { errorMsg = "已取消"; return false; }
 
-                    // 逐轴: 经 CoE 把 PDO 强制重映为松下默认单 PDO (0x1600 / 0x1A00), 让布局确定 + 启用 DC
+                    // 时基: 一律取 master.LoopCycle (PreOp 后 native 已应用 DENI CycleTime), 不假设 1ms。
+                    // 读不到 / 值离谱 → 拒绝连接, 不按 1ms 兜底 (兜底会让主轴物理速度整体错 2 倍/一半)。
+                    uint loopCycleNs = newMaster.LoopCycle;
+                    if (loopCycleNs == 0 || loopCycleNs > 2000000000U)
+                    {
+                        errorMsg = "总线周期无效: master.LoopCycle = " + loopCycleNs + "ns" +
+                                   (loopCycleNs == 0 ? " (主站未应用 DENI CycleTime)" : " (超过 2s, 不合理)") +
+                                   " — 拒绝连接, 不按 1ms 兜底";
+                        return false;
+                    }
+                    connectedLoopNs = (int)loopCycleNs;
+                    Log("总线周期: LoopCycle = " + loopCycleNs + "ns (" +
+                        (loopCycleNs / 1000000.0).ToString("F3", CultureInfo.InvariantCulture) + "ms)");
+
+                    // CPR 实读结果按轴暂存 (AxisController 在连接成功后才建)
+                    cprByAxis = new double[slaveCount];
+
+                    // 逐轴 PDO 易错点: PreOp 经 CoE 把 0x1C12/0x1C13 重映为 ESI 默认单 PDO (0x1600 / 0x1A00),
+                    // 让 Pack=1 结构体 (9/23) 与过程映像逐字节对齐, 再启用 DC Sync0。SM 此时未激活, 不进控制循环。
                     for (int i = 0; i < slaveCount; i++)
                     {
                         var slave = newMaster.Slaves[i];
@@ -574,19 +738,45 @@ namespace Panasonic_ConveyorSync
                         {
                             try
                             {
-                                slave.CoE.SDOWrite(0x1C12, 0, new byte[] { 0 });
-                                slave.CoE.SDOWrite(0x1C12, 1, BitConverter.GetBytes((ushort)0x1600));
-                                slave.CoE.SDOWrite(0x1C12, 0, new byte[] { 1 });
-                                slave.CoE.SDOWrite(0x1C13, 0, new byte[] { 0 });
-                                slave.CoE.SDOWrite(0x1C13, 1, BitConverter.GetBytes((ushort)0x1A00));
-                                slave.CoE.SDOWrite(0x1C13, 0, new byte[] { 1 });
-                                Log($"轴{i + 1} PDO 重映 0x1C12←0x1600 / 0x1C13←0x1A00 (9/23) 完成");
+                                // SDOWrite 返回 bool: 任一条返回 false = 该条没写进去, 不能当"完成"报。
+                                bool remapped =
+                                    slave.CoE.SDOWrite(0x1C12, 0, new byte[] { 0 }) &&
+                                    slave.CoE.SDOWrite(0x1C12, 1, BitConverter.GetBytes((ushort)0x1600)) &&
+                                    slave.CoE.SDOWrite(0x1C12, 0, new byte[] { 1 }) &&
+                                    slave.CoE.SDOWrite(0x1C13, 0, new byte[] { 0 }) &&
+                                    slave.CoE.SDOWrite(0x1C13, 1, BitConverter.GetBytes((ushort)0x1A00)) &&
+                                    slave.CoE.SDOWrite(0x1C13, 0, new byte[] { 1 });
+                                if (remapped) Log($"轴{i + 1} PDO 重映 0x1C12←0x1600 / 0x1C13←0x1A00 (9/23) 完成");
+                                else Log($"轴{i + 1} PDO 重映有 SDO 写入返回 false — 保持驱动默认映射, 由下方 PDO 尺寸自检判定");
                             }
                             catch (Exception ex) { Log($"轴{i + 1} PDO 重映失败(将保持驱动默认): {ex.Message}"); }
                         }
 
-                        if (slave.HasDC) slave.ConfigureDC(1000000);   // Sync0 = 1ms (CSP 必须 DC)
-                        slave.CoE?.SDOWrite(0x10F1, 2, BitConverter.GetBytes((ushort)65535));
+                        // ② CPR 必须来自驱动器实读 (CiA402), 不能拿固定 2^23 当机械真相:
+                        //      counts/输出轴转 = (0x608F:01 / 0x608F:02) × (0x6091:01 / 0x6091:02)
+                        //    同时读 0x6092 进给常数留证据 (角度域不用它; 换线性机构时才有意义)。
+                        //    读失败 / 分母 0 / 值不合理 → 该轴 CPR 未知: 角度显示与抓取区判定禁用,
+                        //    仍可在脉冲域参与主从同步; 绝不回退到固定值或界面猜值。
+                        if (TryReadCountsPerRev(slave, out double cprRead, out string cprDetail))
+                        {
+                            cprByAxis[i] = cprRead;
+                            Log($"轴{i + 1} CPR 实读: {cprDetail}");
+                        }
+                        else
+                        {
+                            cprByAxis[i] = 0;
+                            Log($"轴{i + 1} CPR 未知: {cprDetail} — 角度显示与抓取区判定禁用 (仍可按脉冲同步)");
+                        }
+
+                        // CSP 多轴同拍依赖 DC Sync0: 配置失败 = 各轴时基不同, 拒绝继续连接 (不要自称 CSP 同步)。
+                        if (slave.HasDC && !slave.ConfigureDC(loopCycleNs))   // Sync0 = 总线周期 (参数单位 ns)
+                        {
+                            errorMsg = $"轴{i + 1} ConfigureDC({loopCycleNs}ns) 返回失败 — CSP 主从同步依赖 DC Sync0, 拒绝连接";
+                            return false;
+                        }
+                        // 放宽同步错误容限; 写不进只降到驱动默认容限, 不影响连接, 但必须留痕。
+                        if (slave.CoE != null && !slave.CoE.SDOWrite(0x10F1, 2, BitConverter.GetBytes((ushort)65535)))
+                            Log($"轴{i + 1} 0x10F1:02 写入失败 — 同步错误容限保持驱动默认");
                     }
 
                     if (!newMaster.SetState(EcState.SafeOp)) { errorMsg = "SafeOp 失败"; return false; }
@@ -649,6 +839,9 @@ namespace Panasonic_ConveyorSync
 
             master = newMaster;
 
+            // 时基: 用连接期从 master.LoopCycle 读到的真值 (无效已在连接流程拒绝, 此处不兜底 1ms)。
+            _loopCycleNs = connectedLoopNs;
+
             // 建轴对象
             var list = new List<AxisController>();
             for (int i = 0; i < slaveCount; i++)
@@ -658,10 +851,13 @@ namespace Panasonic_ConveyorSync
                 var a = new AxisController(i, physAddr);
                 a.CurrentTarget = master.Slaves[i].PDO.InputsMapping<PA_Input>().PositionActualValue;
                 a.Base = a.CurrentTarget;
-                a.PrevActualPos = a.CurrentTarget;   // 防首周期速度估算 (actPos-0)*1000 溢出
+                a.PrevActualPos = a.CurrentTarget;   // 防首周期速度估算把 (actPos-0) 按总线周期放大后溢出
+                a.CountsPerRev = cprByAxis != null && i < cprByAxis.Length ? cprByAxis[i] : 0;
+                a.CprKnown = a.CountsPerRev > 0;
                 list.Add(a);
             }
             axes = list.ToArray();
+            RefreshMasterCpr();     // 主轴角度换算基准取实读 CPR; 未知 → 角度/抓取区禁用
 
             alarmMgr.Reset();
             _groupStopLatched = false;
@@ -672,7 +868,7 @@ namespace Panasonic_ConveyorSync
             _syncRunning = false;
             _jogMasterDir = 0;
             _resyncRequested = false;
-            _masterStep = Math.Max(1, (int)(numMasterSpeed.Value / 1000m));
+            _masterStep = MasterStepFromSpeed(numMasterSpeed.Value);
             _encoderMode = rbEncoder.Checked;
             _encoderInitPending = true;
             _zoneFromDeg = (double)numZoneFrom.Value;
@@ -726,8 +922,9 @@ namespace Panasonic_ConveyorSync
                     GroupStop(ax, $"轴{si} 掉出 OP ({ns})");
                 }
             };
-            master.Events.EmergencyEvent += (mi, si, code, reg, b1, w1, w2) =>
+            master.Events.EmergencyEventDetailed += (s, e) =>
             {
+                ushort si = e.SlaveIndex; ushort code = e.ErrorCode; ushort reg = e.ErrorReg;
                 Log($"[紧急] 轴{si} 错误码: 0x{code:X4} reg=0x{reg:X2}");
                 int ax = si - 1; if (ax < 0 || ax >= axes.Length) return;
                 var sev = (reg & 0x30) != 0 ? AlarmSeverity.Fault : AlarmSeverity.Warning;
@@ -811,7 +1008,7 @@ namespace Panasonic_ConveyorSync
             _jogMasterDir = 0;
             foreach (var a in axes) { a.ServoEnabled = false; a.FaultReset = false; }
             isRunning = false;
-            try { master?.Events.ProcessDataCyclicSync -= OnPdoCycle; } catch { }   // 退订 PDO 周期回调, 防 master 释放后回调访问 m.Slaves[...] → native UAF
+            try { if (master != null) master.Events.ProcessDataCyclicSync -= OnPdoCycle; } catch { }   // 退订 PDO 周期回调, 防 master 释放后回调访问 m.Slaves[...] → native UAF
             try { DarraEtherCAT.Logs.Updated -= OnLogUpdated; } catch (Exception ex) { Console.WriteLine($"[Disconnect] 取消日志订阅异常: {ex.Message}"); }
 
             JoinWorkers();
@@ -823,6 +1020,8 @@ namespace Panasonic_ConveyorSync
                 Task.Run(() => { try { m.Close(); } catch (Exception ex) { Console.WriteLine($"[Disconnect] Close异常: {ex.Message}"); } });
 
             axes = new AxisController[0];
+            _masterCpr = 0;
+            _masterCprKnown = false;      // 断开后不保留上次连接的角度基准 (下次连接重新实读)
             gridAxes.Rows.Clear();
             gridProducts.Rows.Clear();
             lock (_prodLock) { _products.Clear(); }
@@ -882,7 +1081,7 @@ namespace Panasonic_ConveyorSync
             try { _connectCts?.Cancel(); } catch (ObjectDisposedException) { } catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[OnFormClosing] CTS Cancel 异常: {ex.Message}"); }
             try { DarraEtherCAT.Logs.Updated -= OnLogUpdated; } catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[OnFormClosing] 取消日志订阅异常: {ex.Message}"); }
             isRunning = false;
-            try { master?.Events.ProcessDataCyclicSync -= OnPdoCycle; } catch { }
+            try { if (master != null) master.Events.ProcessDataCyclicSync -= OnPdoCycle; } catch { }
             JoinWorkers();
             try { DarraEtherCAT.Abort(); } catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[OnFormClosing] Abort 异常: {ex.Message}"); }
             var m = master;

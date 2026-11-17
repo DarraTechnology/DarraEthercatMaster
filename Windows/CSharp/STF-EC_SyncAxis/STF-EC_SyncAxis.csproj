@@ -13,7 +13,11 @@
     <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
     <FileAlignment>512</FileAlignment>
   </PropertyGroup>
-  <!-- x64 閰嶇疆 -->
+  <!-- 本地包源: 优先从仓内 CSharp\bin\Debug 取 Darra.EtherCAT.Master, 取不到时回落 NuGet.org -->
+  <PropertyGroup>
+    <RestoreAdditionalProjectSources>$(RestoreAdditionalProjectSources);..\..\..\..\Darra_EtherCAT_ClassLibrary\CSharp\bin\Debug</RestoreAdditionalProjectSources>
+  </PropertyGroup>
+  <!-- x64 配置 -->
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|x64' ">
     <PlatformTarget>x64</PlatformTarget>
     <DebugSymbols>true</DebugSymbols>
@@ -36,7 +40,7 @@
     <WarningLevel>4</WarningLevel>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
-  <!-- AnyCPU 閰嶇疆 (缁熶竴鎸囧悜 x64 native DLL) -->
+  <!-- AnyCPU 配置 (统一指向 x64 native DLL) -->
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
     <PlatformTarget>x64</PlatformTarget>
     <DebugSymbols>true</DebugSymbols>
@@ -75,7 +79,16 @@
     <Compile Include="MainForm.Designer.cs">
       <DependentUpon>MainForm.cs</DependentUpon>
     </Compile>
+    <Compile Include="MainForm.Layout.cs">
+      <DependentUpon>MainForm.cs</DependentUpon>
+    </Compile>
+    <Compile Include="MainForm.Audit.cs">
+      <DependentUpon>MainForm.cs</DependentUpon>
+    </Compile>
+    <Compile Include="Ui\CardPanel.cs" />
+    <Compile Include="Ui\UiStyles.cs" />
     <Compile Include="Program.cs" />
+    <Compile Include="Telemetry.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <ItemGroup>
@@ -83,17 +96,26 @@
       <DependentUpon>MainForm.cs</DependentUpon>
     </EmbeddedResource>
   </ItemGroup>
-  <!-- SDK: NuGet.org 鍦ㄧ嚎鍖?Darra.EtherCAT (鍚?native Darra.Core.dll) -->
+  <!-- SDK: NuGet.org 在线包 Darra.EtherCAT (含 native Darra.Core.dll) -->
   <ItemGroup>
-    <PackageReference Include="Darra.EtherCAT.Master" Version="2.9.140" />
+    <PackageReference Include="Darra.EtherCAT.Master" Version="2.13.16" />
   </ItemGroup>
-  <!-- EtherCATRestore 瀵煎嚭椤圭洰 (鍗曚竴閰嶇疆, STF-EC 榛樿 PDO 宸插惈 CSP/PP 鍏ㄩ儴瀵硅薄) - 閫氶厤绗﹁嚜鍔ㄥ寘鍚? 鎺掗櫎 obj/bin -->
+  <!-- EtherCATRestore 导出项目 (单一配置, STF-EC 默认 PDO 已含 CSP/PP 全部对象) - 通配符自动包含, 排除 obj/bin -->
+  <!-- config.deni 由现场 GUI 导出, 不入库 (.gitignore 排除) → 必须带 Exists 条件:
+       干净 clone 里该文件不存在时, 显式 Include + CopyToOutputDirectory 会以 MSB3030 打断编译。 -->
   <ItemGroup>
-    <None Include="EtherCATRestore\**\*.*" Exclude="EtherCATRestore\**\obj\**;EtherCATRestore\**\bin\**">
+    <None Include="EtherCATRestore\EtherCATRestore\config.deni" Condition="Exists('EtherCATRestore\EtherCATRestore\config.deni')">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <Link>%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <Link>EtherCATRestore\config.deni</Link>
+    </None>
+    <!-- 放置说明随输出: 打开 bin\Debug 或 bin\Release 下的 EtherCATRestore\ 即可看到 config.deni 该放哪 -->
+    <None Include="EtherCATRestore\EtherCATRestore\把GUI导出的config.deni放这里.txt">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Link>EtherCATRestore\把GUI导出的config.deni放这里.txt</Link>
     </None>
     <None Include="README.md" />
+    <None Remove="config.deni" />
+    <Content Remove="config.deni" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

@@ -16,14 +16,12 @@ using static DarraEtherCAT_Master.LogCategory;
 namespace Panasonic_CNC_Interpolation
 {
     // ==================== 松下 MINAS A6B 伺服 PDO (CiA 402, Profile 402) ====================
-    // 厂商: Panasonic  型号: MINAS A6B
-    // PDO 用 ESI 默认映射 (来源 ESI: panasonic_minas-a6bf_v1_9_1_0_117_0.xml):
-    //   RxPDO 0x1600 (输出, SM2) = 9 字节
-    //   TxPDO 0x1A00 (输入, SM3) = 23 字节
-    // 字段顺序 = PDO 条目顺序, 逐字节一致, 不可调换。
-    //
-    // 本例 = CNC 多轴轨迹插补: 多个伺服轴 (X/Y/Z) 联动走 G 代码描述的直线 (G01) / 圆弧 (G02/G03) 轨迹。
-    // 只用 CSP (Mode=8): 主站每 PDO 周期 (1ms, DC Sync0) 把插补出的目标位置下发各轴, 从站做精插补。
+    // 通用伺服启动参考 (CiA 402 / PDO / DENI, 本例为松下 MINAS A6B CNC 多轴插补):
+    // DENI: 不可手工编辑, 须主站 GUI 扫描真实从站后导出。导出时保持 ESI 默认 PDO (Rx 9 / Tx 23)。
+    // PDO:  Pack=1; 字段顺序必须与 DENI 条目逐字节一致。RxPDO 0x1600 = 9 字节, TxPDO 0x1A00 = 23 字节。
+    //       PreOp 经 CoE 把 0x1C12/0x1C13 重映为单 PDO, 并用 OutputsByteCount/InputsByteCount 与结构体自检。
+    // CiA402: 控制字 0x6040 走 0x06→0x07→0x0F, 故障复位 0x80; 连接后不自动使能; 未使能时目标=实际, 防跳变。
+    // 连续轨迹必须 CSP (0x6060=8) + DC Sync0 = 总线周期 (本案例硬门要求 1ms): 每周期写 0x607A。PP 是点到点, 不适合插补。
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct PA_Output  // 9 字节 RxPDO 0x1600
@@ -193,11 +191,19 @@ namespace Panasonic_CNC_Interpolation
         public volatile bool GraceResetPending; // 运行/设原点后 → 下周期重置 grace
         public bool WasEligible;                // 曾真正就绪(掉OP 边沿判定用; 仅 PDO 线程)
         public int FollowErrConsec;             // 跟随误差连续超限计数 (仅 PDO 线程)
-        public int FollowErrLimit = 50000;      // 每轴跟随误差阈值(脉冲); 松下 23 位编码器一圈 = 8388608
+        public int FollowErrLimit = 50000;      // 每轴跟随误差阈值(脉冲); 一圈实际计数以驱动器实读 CPR 为准
 
         // —— 每轴限制 (UI 写, PDO 读; double 低频整量写, 同 Origin 处理) ——
         public double MinMm = 0, MaxMm = 0;     // 软限位 (程序坐标 mm); MinMm==MaxMm → 该轴不限位
         public double VmaxMmS = 0;              // 每轴最大速度 (mm/s); 0 → 不限速
+
+        // —— 脉冲当量 (连接期写入, PDO 读; 低频整量写) ——
+        // 来自驱动器 CiA402 实读 0x608F/0x6091/0x6092 换算; 0 = 未知 (该轴不做 mm 换算)。
+        // 手填值只有在显式勾选 [手动覆盖] 时才写进来, 并标记来源, 不做默认兜底。
+        public double PulsesPerMm;
+        public volatile bool PulsesPerMmKnown;
+        public volatile bool PulsesPerMmFromDrive;   // true=实读, false=手动覆盖
+        public volatile string PulsesPerMmSource = "";
 
         // —— 异常闩 (PDO 线程置, 50ms 消费侧据边沿 Raise/Clear) ——
         public volatile bool AlarmFollowError;
@@ -284,11 +290,11 @@ namespace Panasonic_CNC_Interpolation
         volatile bool isRunning = false;
         private CancellationTokenSource _connectCts;
         Thread _statusThread;                   // UI 刷新线程引用: 断开/关闭前先 Join 再 Close, 防 native UAF
+        Task _closeTask;                        // 后台 Close 任务: 关窗体时等它收口, 防进程退出打断 native teardown
 
         volatile AxisController[] axes = new AxisController[0];   // 引用字段 volatile: 后台线程读引用快照的可见性保证
 
-        // 松下 A6 23 位编码器: 一圈 = 8388608 脉冲
-        const int PULSES_PER_REV = 8388608;
+        // 位置单位 (每圈 counts) 不再写死: 连接期按 CiA402 实读 0x608F / 0x6091 / 0x6092 (见 TryReadPulsesPerMm)。
 
         // ==================== CNC 插补运行态 ====================
         // 规划阶段 (UI 线程) 一次性算好 _segs 放 volatile 数组, PDO 线程只读。
@@ -308,7 +314,6 @@ namespace Panasonic_CNC_Interpolation
         // 那次 volatile 写形成内存屏障, 保证 PDO 线程在见到 _trajRunning=true 时也看到这些值。
         double _planAccel = 500;                // 最大加速度 mm/s²
         double _planJerk = 5000;                // 最大加加速度 mm/s³
-        volatile int _planPulsesPerMm = 10000;  // 脉冲/mm
         volatile bool _planSCurve = false;      // true=S曲线, false=梯形
 
         // UI 显示用快照 (PDO 写, UI 读; double 不能 volatile, 仅供显示, x64 对齐读写足够)
@@ -320,12 +325,19 @@ namespace Panasonic_CNC_Interpolation
         volatile float _uiToolX = 0;
         volatile float _uiToolY = 0;
 
-        const double DT = 0.001;                // PDO 周期 1ms (秒)
+        // PDO 周期 1ms (秒)。本值同时进弧长/加速度/jerk 三处积分, 连接时按 master.LoopCycle
+        // 硬门校验必须等于 1_000_000ns (见 ConnectAsync); 换总线周期要重新整定运动学常数, 不能静默换算。
+        // ★ 本案例的 1ms 假设清单 (全部由 ConnectAsync 的时基硬门兜住, 非 1ms 直接拒绝运行):
+        //   ① 弧长积分 ds = v·DT; ② 梯形加减速 dv = a·DT; ③ S 曲线加速度斜坡 da = jerk·DT;
+        //   ④ FE_CONSEC_N 跟随误差去抖 = 50 拍 ≈ 50ms; ⑤ GRACE_CYCLES 宽限 = 200 拍 ≈ 200ms;
+        //   ⑥ ConfigureDC 的 Sync0 周期 (取 master.LoopCycle, 硬门保证 = 1ms);
+        //   ⑦ PDO_LOSS_FAULT 连续丢帧阈值 5 拍 (驱动器事件计数, 1ms 下 ≈5ms)。
+        const double DT = 0.001;
 
         // 轴总览表列索引
         const int COL_AXIS = 0, COL_ADDR = 1, COL_ROLE = 2, COL_STATE = 3, COL_SW = 4,
                   COL_ACTPOS = 5, COL_TGTPOS = 6, COL_FE = 7, COL_ENABLED = 8,
-                  COL_MIN = 9, COL_MAX = 10, COL_VMAX = 11;   // 软限位下/上限(mm) + 每轴最大速度(mm/s), 可编辑
+                  COL_MIN = 9, COL_MAX = 10, COL_VMAX = 11, COL_PULSE = 12;   // 软限位下/上限(mm) + 每轴最大速度(mm/s), 可编辑; 脉冲/mm 为实读回显
 
         // ==================== 报警字段 ====================
         readonly AlarmManager alarmMgr = new AlarmManager();
@@ -335,7 +347,7 @@ namespace Panasonic_CNC_Interpolation
         // 报警表列索引
         const int ACOL_TIME = 0, ACOL_AXIS = 1, ACOL_SEV = 2, ACOL_TYPE = 3, ACOL_MSG = 4, ACOL_STATE = 5;
 
-        // 报警阈值 / 防误报参数
+        // 报警阈值 / 防误报参数 (拍数口径只在 1ms 成立, 由 ConnectAsync 时基硬门保证)
         const int FE_CONSEC_N = 50;     // 跟随误差去抖周期数 (≈50ms@1ms)
         const int GRACE_CYCLES = 200;   // 运行/设原点/刚使能后宽限 (≈200ms@1ms)
         const int PDO_LOSS_FAULT = 5;   // 连续丢帧故障阈值
@@ -397,6 +409,16 @@ namespace Panasonic_CNC_Interpolation
             btnPause.Click += btnPause_Click;
             btnStop.Click += btnStop_Click;
 
+            // 脉冲当量 [手动覆盖] 开关: 默认关闭 = 只用驱动器实读值; 勾选后手填值只补实读失败的轴并标注。
+            chkManualPulses.CheckedChanged += (s, e) =>
+            {
+                numPulsesPerMm.ReadOnly = !chkManualPulses.Checked;   // 只有覆盖模式才允许手填
+                Log(chkManualPulses.Checked
+                    ? "脉冲当量: 已启用 [手动覆盖] — 手填值只用于实读失败的轴, 界面与日志标注 [手动覆盖]"
+                    : "脉冲当量: 已关闭 [手动覆盖] — 只用驱动器实读值");
+                ApplyPulsesPerMmOverride();
+            };
+
             // 报警复位
             btnAlarmAck.Click += btnAlarmAck_Click;
         }
@@ -429,6 +451,7 @@ namespace Panasonic_CNC_Interpolation
             AddTextCol("行程下限(mm)", 92, false);                                        // 9  可编辑 (软限位; 下=上=0 则该轴不限)
             AddTextCol("行程上限(mm)", 92, false);                                        // 10 可编辑
             AddTextCol("最大速度(mm/s)", 104, false);                                     // 11 可编辑 (0=不限)
+            AddTextCol("脉冲/mm (实读)", 132, true);                                      // 12 只读回显: 来源 实读 / [手动覆盖]
         }
 
         void AddTextCol(string header, int width, bool readOnly)
@@ -456,6 +479,9 @@ namespace Panasonic_CNC_Interpolation
                 row.Cells[COL_MIN].Value = a.MinMm.ToString("F1", CultureInfo.InvariantCulture);
                 row.Cells[COL_MAX].Value = a.MaxMm.ToString("F1", CultureInfo.InvariantCulture);
                 row.Cells[COL_VMAX].Value = a.VmaxMmS.ToString("F0", CultureInfo.InvariantCulture);
+                row.Cells[COL_PULSE].Value = a.PulsesPerMmKnown
+                    ? a.PulsesPerMm.ToString("F3", CultureInfo.InvariantCulture) + " " + a.PulsesPerMmSource
+                    : "未知";
             }
         }
 
@@ -493,6 +519,13 @@ namespace Panasonic_CNC_Interpolation
             }
 
             if (e.ColumnIndex != COL_ROLE) return;
+            // 运行中改角色 = 把某个坐标分量换到另一根轴上, 插补正在跑 → 目标瞬跳/撞机。先停止再改。
+            if (_trajRunning)
+            {
+                row.Cells[COL_ROLE].Value = a.Role.ToString();
+                Log("运行中不可改角色, 请先 [停止]");
+                return;
+            }
             string text = Convert.ToString(row.Cells[COL_ROLE].Value);
             AxisRole newRole = AxisRole.禁用;
             if (text == "X") newRole = AxisRole.X;
@@ -878,8 +911,23 @@ namespace Panasonic_CNC_Interpolation
             // 拷参数快照
             _planAccel = (double)numAccel.Value;
             _planJerk = (double)numJerk.Value;
-            _planPulsesPerMm = (int)numPulsesPerMm.Value;
             _planSCurve = rbSCurve.Checked;
+
+            // 脉冲当量是 mm→counts 的唯一换算依据: 连接时按 CiA402 实读 (0x608F/0x6091/0x6092)。
+            // 手填值只有在显式勾选 [手动覆盖] 时才生效 (默认不覆盖)。任一参与插补的轴未知 → 拒绝运行,
+            // 不拿默认值/猜值兜底 (那样会把 mm 坐标换成错误脉冲 → 轨迹整体偏移甚至撞机)。
+            ApplyPulsesPerMmOverride();
+            foreach (var a in axes)
+            {
+                if (a.Role == AxisRole.禁用) continue;
+                if (a.PulsesPerMmKnown && a.PulsesPerMm > 0) continue;
+                string reason = $"轴{a.SlaveIndex + 1}({a.Role}) 脉冲当量未知: 驱动器 0x608F/0x6091/0x6092 实读失败 " +
+                                "(或读数不合理), 无法把 mm 坐标换算成脉冲。可先修好驱动器对象, 或显式勾选 [手动覆盖] 并填机械实测值。";
+                Log(reason);
+                MessageBox.Show(reason, "脉冲当量未知", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
             double accel = _planAccel;
             double feedMmS = feedMmMin / 60.0;       // mm/min → mm/s
             double junctionDev = (double)numJunctionDev.Value;
@@ -897,8 +945,24 @@ namespace Panasonic_CNC_Interpolation
             _trajPaused = false;
             _trajRunning = true;
             Log($"运行: {_segs.Length} 段, 总长 {totalLen:F2} mm, 进给 {feedMmMin:F0} mm/min, " +
-                $"加速度 {accel:F0} mm/s², {(_planSCurve ? "S曲线" : "梯形")}, 脉冲/mm {_planPulsesPerMm}");
+                $"加速度 {accel:F0} mm/s², {(_planSCurve ? "S曲线" : "梯形")}, {DescribePulsesPerMm()}");
             RefreshPreviewFromText();
+        }
+
+        // 运行日志用: 逐轴列出实际参与换算的脉冲当量与来源 (实读 / [手动覆盖])。
+        string DescribePulsesPerMm()
+        {
+            var sb = new StringBuilder("脉冲/mm ");
+            bool first = true;
+            foreach (var a in axes)
+            {
+                if (a.Role == AxisRole.禁用) continue;
+                if (!first) sb.Append(" | ");
+                first = false;
+                sb.Append(a.Role).Append('=').Append(a.PulsesPerMm.ToString("F3", CultureInfo.InvariantCulture));
+                if (!a.PulsesPerMmFromDrive) sb.Append("[手动覆盖]");
+            }
+            return sb.ToString();
         }
 
         void btnPause_Click(object sender, EventArgs e)
@@ -916,11 +980,13 @@ namespace Panasonic_CNC_Interpolation
         }
 
         // ==================== CiA 402 ====================
+        // 状态字 0x6041 用掩码 0x6F (运行态) / 0x4F (故障态) 解析, 不要拿原始整数当状态。
+        // 使能握手由 PDO 控制字驱动 (0x06→0x07→0x0F); 故障态先 0x80 再重新握手。未使能时目标=实际, 防跳变。
 
         static string ParseDriveState(ushort sw)
         {
             if ((sw & 0x4F) == 0x00) return "NotReadyToSwitchOn";
-            if ((sw & 0x6F) == 0x40) return "SwitchOnDisabled";
+            if ((sw & 0x4F) == 0x40) return "SwitchOnDisabled";   // 掩码 0x4F: bit4/bit5 在该态为 don't-care
             if ((sw & 0x6F) == 0x21) return "ReadyToSwitchOn";
             if ((sw & 0x6F) == 0x23) return "SwitchedOn";
             if ((sw & 0x6F) == 0x27) return "OperationEnabled";
@@ -931,7 +997,7 @@ namespace Panasonic_CNC_Interpolation
         }
 
         static bool IsOperationEnabled(ushort sw) => (sw & 0x6F) == 0x27;
-        static bool IsSwitchOnDisabled(ushort sw) => (sw & 0x6F) == 0x40;
+        static bool IsSwitchOnDisabled(ushort sw) => (sw & 0x4F) == 0x40;   // 掩码 0x4F: bit4/bit5 在该态为 don't-care
         static bool IsReadyToSwitchOn(ushort sw) => (sw & 0x6F) == 0x21;
         static bool IsSwitchedOn(ushort sw) => (sw & 0x6F) == 0x23;
         static bool IsFault(ushort sw) => (sw & 0x4F) == 0x08;
@@ -941,14 +1007,176 @@ namespace Panasonic_CNC_Interpolation
 
         // ==================== 连接 ====================
 
+        // DENI 易错点: 必须是 GUI 扫描真实从站后导出的 config.deni, 不可手工编辑。
+        // 换现场拓扑重新导出覆盖即可, 轴数会自动适配; 缺文件或 VID/PID/PDO 不符会进不了 OP。
         string GetDeniPath()
         {
             string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
             return Path.Combine(exeDir, "EtherCATRestore", "config.deni");
         }
 
+        // ==================== CiA402 位置单位 (脉冲当量) 实读 ====================
+        // 与 Ezi-SERVO2_CSP_PP / STF-EC_CSP_PP 同一套公式 (两者都按 0x608F × 0x6091 算 counts/转),
+        // 本例是直线轴, 再除以 0x6092 进给常数得到 counts/mm:
+        //   counts/输出轴转 = (0x608F:01 编码器增量 / 0x608F:02 电机转数) × (0x6091:01 电机转数 / 0x6091:02 输出轴转数)
+        //   mm/输出轴转     =  0x6092:01 进给量 / 0x6092:02 输出轴转数
+        //   脉冲/mm         =  counts/输出轴转 ÷ mm/输出轴转
+        // 判据: 任一读失败 / 分母 0 / counts/转、mm/转 或最终脉冲/mm 超出合理量程
+        //       (counts/转 ∈ [1, 1e8]; mm/转 ∈ (0, 1e6]; 脉冲/mm ∈ [1, 1e7] = 本案例界面量程) → false = CPR 未知。
+        // 绝不回退到任何默认值或界面手填值 (手填值只在 [手动覆盖] 显式勾选后生效)。
+        bool TryReadPulsesPerMm(DarraEtherCAT.Slave slave, out double pulsesPerMm, out string detail)
+        {
+            pulsesPerMm = 0;
+            detail = "";
+            try
+            {
+                if (slave.CoE == null) { detail = "CoE 邮箱不可用"; return false; }
+
+                uint increments, encoderRevolutions, gearMotorRevolutions, gearShaftRevolutions, feed, feedShaftRevolutions;
+                string why;
+                if (!TryReadSdoUInt32(slave, 0x608F, 1, out increments, out why) ||
+                    !TryReadSdoUInt32(slave, 0x608F, 2, out encoderRevolutions, out why) ||
+                    !TryReadSdoUInt32(slave, 0x6091, 1, out gearMotorRevolutions, out why) ||
+                    !TryReadSdoUInt32(slave, 0x6091, 2, out gearShaftRevolutions, out why) ||
+                    !TryReadSdoUInt32(slave, 0x6092, 1, out feed, out why) ||
+                    !TryReadSdoUInt32(slave, 0x6092, 2, out feedShaftRevolutions, out why))
+                {
+                    detail = "位置单位实读失败: " + why;
+                    return false;
+                }
+
+                if (encoderRevolutions == 0 || gearMotorRevolutions == 0 || gearShaftRevolutions == 0 || feedShaftRevolutions == 0)
+                {
+                    detail = "分母为 0 (608F:02=" + encoderRevolutions + ", 6091:01=" + gearMotorRevolutions +
+                             ", 6091:02=" + gearShaftRevolutions + ", 6092:02=" + feedShaftRevolutions + ")";
+                    return false;
+                }
+                if (increments == 0 || feed == 0)
+                {
+                    detail = "分子为 0 (608F:01=" + increments + ", 6092:01=" + feed + ")";
+                    return false;
+                }
+
+                double countsPerRev = (double)increments / encoderRevolutions * gearMotorRevolutions / gearShaftRevolutions;
+                double mmPerRev = (double)feed / feedShaftRevolutions;
+                string evidence = "0x608F=" + increments + "/" + encoderRevolutions +
+                                  ", 0x6091=" + gearMotorRevolutions + "/" + gearShaftRevolutions +
+                                  ", 0x6092=" + feed + "/" + feedShaftRevolutions +
+                                  " → " + countsPerRev.ToString("F1", CultureInfo.InvariantCulture) + " counts/转 ÷ " +
+                                  mmPerRev.ToString("F3", CultureInfo.InvariantCulture) + " mm/转";
+
+                if (double.IsNaN(countsPerRev) || double.IsInfinity(countsPerRev) || countsPerRev < 1 || countsPerRev > 100000000)
+                {
+                    detail = evidence + " — counts/转 不合理";
+                    return false;
+                }
+                if (double.IsNaN(mmPerRev) || double.IsInfinity(mmPerRev) || mmPerRev <= 0 || mmPerRev > 1000000)
+                {
+                    detail = evidence + " — mm/转 不合理";
+                    return false;
+                }
+
+                double perMm = countsPerRev / mmPerRev;
+                if (double.IsNaN(perMm) || double.IsInfinity(perMm) || perMm < 1 || perMm > 10000000)
+                {
+                    detail = evidence + " → " + perMm.ToString("F3", CultureInfo.InvariantCulture) +
+                             " 脉冲/mm 不合理 (0x6092 进给常数的单位可能不是 mm)";
+                    return false;
+                }
+
+                pulsesPerMm = perMm;
+                detail = evidence + " → " + perMm.ToString("F3", CultureInfo.InvariantCulture) + " 脉冲/mm";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                detail = ex.GetType().Name + ": " + ex.Message;
+                return false;
+            }
+        }
+
+        // 读一个 UINT32 SDO 子项; 失败时 why 带 索引/子索引 + abort 码 + wkc, 现场可区分
+        // "对象不存在(0x06020000)" 与 "通信丢响应"; 长度不足 4 字节同样视为未知 (不猜值)。
+        static bool TryReadSdoUInt32(DarraEtherCAT.Slave slave, ushort index, byte sub, out uint value, out string why)
+        {
+            value = 0;
+            why = "";
+            try
+            {
+                byte[] data = slave.CoE.SDORead(index, sub, out SdoReadResult r, false);
+                if (data == null || data.Length < 4)
+                {
+                    why = "0x" + index.ToString("X4") + ":" + sub.ToString("X2") + " " + r;
+                    return false;
+                }
+                value = BitConverter.ToUInt32(data, 0);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                why = "0x" + index.ToString("X4") + ":" + sub.ToString("X2") + " " + ex.GetType().Name + ": " + ex.Message;
+                return false;
+            }
+        }
+
+        // 手填脉冲当量 = 显式覆盖 (默认关闭)。勾选后才把界面值写给"实读失败"的轴并标 [手动覆盖];
+        // 实读成功的轴永远用实读值 (实读优先)。未勾选时界面框只做只读回显, 不参与运动换算。
+        void ApplyPulsesPerMmOverride()
+        {
+            var arr = axes;
+            if (arr == null) return;
+            bool manual = chkManualPulses != null && chkManualPulses.Checked;
+            double manualValue = numPulsesPerMm != null ? (double)numPulsesPerMm.Value : 0;
+            foreach (var a in arr)
+            {
+                if (a.PulsesPerMmFromDrive && a.PulsesPerMm > 0) continue;   // 实读优先, 不被手填覆盖
+                if (manual && manualValue > 0)
+                {
+                    a.PulsesPerMm = manualValue;
+                    a.PulsesPerMmKnown = true;
+                    a.PulsesPerMmFromDrive = false;
+                    a.PulsesPerMmSource = "[手动覆盖]";
+                }
+                else
+                {
+                    a.PulsesPerMm = 0;
+                    a.PulsesPerMmKnown = false;
+                    a.PulsesPerMmFromDrive = false;
+                    a.PulsesPerMmSource = "";
+                }
+            }
+            RefreshPulsesPerMmEcho();
+        }
+
+        // 界面「脉冲 / mm」框只做显示 (只读回显): 优先取实读值; 没有任何实读值时显示 0 = 未知。
+        void RefreshPulsesPerMmEcho()
+        {
+            if (numPulsesPerMm == null) return;
+            var arr = axes;
+            double echo = 0;
+            bool anyDrive = false;
+            if (arr != null)
+                foreach (var a in arr)
+                    if (a.PulsesPerMmFromDrive && a.PulsesPerMm > 0) { echo = a.PulsesPerMm; anyDrive = true; break; }
+            if (!anyDrive && chkManualPulses != null && chkManualPulses.Checked)
+                echo = (double)numPulsesPerMm.Value;       // 覆盖模式下保留操作员填的值
+            decimal shown = 0;
+            if (echo > 0)
+            {
+                double rounded = Math.Round(echo, 3);
+                if (rounded < (double)numPulsesPerMm.Minimum) rounded = (double)numPulsesPerMm.Minimum;
+                if (rounded > (double)numPulsesPerMm.Maximum) rounded = (double)numPulsesPerMm.Maximum;
+                shown = (decimal)rounded;
+            }
+            if (numPulsesPerMm.Value != shown) numPulsesPerMm.Value = shown;
+        }
+
         async void btnConnect_Click(object sender, EventArgs e)
         {
+            // 幂等: 已连接时再点「连接」不再 Build 第二个主站 (否则会覆盖 master, 前一个实例和
+            // 它的 PDO 线程失去引用, 现场表现为掉站/蓝屏风险)。重连必须先 [断开]。
+            if (master != null) { Log("已连接, 请先 [断开] 再重新连接"); return; }
+
             string deniPath = GetDeniPath();
 
             if (!File.Exists(deniPath))
@@ -969,6 +1197,8 @@ namespace Panasonic_CNC_Interpolation
             DarraEtherCAT newMaster = null;
             string errorMsg = null;
             int slaveCount = 0;
+            double[] pulsesPerMmByAxis = null;      // 连接期实读的脉冲当量 (counts/mm), 0 = 未知
+            string[] pulsesSourceByAxis = null;
 
             bool success = await Task.Run(() =>
             {
@@ -987,39 +1217,93 @@ namespace Panasonic_CNC_Interpolation
                     }
 
                     newMaster = buildResult.Master;
+
                     slaveCount = newMaster.SlaveCount;
                     if (slaveCount <= 0) { errorMsg = "未扫描到任何从站"; return false; }
                     if (ct.IsCancellationRequested) { errorMsg = "已取消"; return false; }
 
-                    if (!newMaster.SetState(EcState.PreOp)) { errorMsg = "PreOp 失败"; return false; }
+                    if (!newMaster.SetState(EcState.PreOp, out string preOpErr)) { errorMsg = "PreOp 失败: " + preOpErr; return false; }
                     if (ct.IsCancellationRequested) { errorMsg = "已取消"; return false; }
+
+                    // 时基硬门 (必须在 PreOp 之后取真值): Build 阶段 native 可能还没应用 DENI CycleTime,
+                    // 只有开跑前回读 master.LoopCycle 才是主站真正要用的周期。DT=0.001 同时进弧长/加速度/
+                    // jerk 三处积分, Sync0 也必须等于总线周期。周期不是 1ms 时轨迹几何与时间会整体错位,
+                    // 跟随误差累积掉 OP 且无告警。这里直接拒绝运行, 不静默换算 —— 运动学常数需按新周期整定。
+                    uint loopCycleNs = newMaster.LoopCycle;
+                    if (loopCycleNs != 1000000U)
+                    {
+                        errorMsg = "本案例要求 1ms 总线周期 (DENI CycleTime = 1000000ns), 实际读到 " +
+                                   loopCycleNs + "ns" +
+                                   (loopCycleNs == 0 ? " (主站未回读到周期, 请检查 DENI 的 MasterConfig/CycleTime)" : "") +
+                                   "。插补 DT 与加减速参数按 1ms 整定, 不自动换算; 请把 DENI 周期改为 1ms 后重新连接。";
+                        return false;
+                    }
+                    Log($"总线周期校验通过: {loopCycleNs}ns (1ms), 插补 DT=0.001");
+
+                    // 脉冲当量实读结果按轴暂存 (AxisController 在连接成功后才建)
+                    pulsesPerMmByAxis = new double[slaveCount];
+                    pulsesSourceByAxis = new string[slaveCount];
 
                     // 逐轴: PreOp 内经 CoE 把 PDO 强制重映成松下单 PDO (RxPDO 0x1600 / TxPDO 0x1A00) + ConfigureDC
                     for (int i = 0; i < slaveCount; i++)
                     {
                         var slave = newMaster.Slaves[i];
 
-                        // ① PDO 重映成单 PDO (松下 A6B 默认 0x1600/0x1A00), 一次性初始化 (SM 此时未激活, 不进控制循环)。
+                        // ① PDO 易错点: PreOp 经 CoE 把 0x1C12/0x1C13 重映为 ESI 默认单 PDO (0x1600 / 0x1A00)。
+                        //    结构体 9/23 字节必须与 DENI 条目逐字节一致; SM 此时未激活, 一次性初始化, 不进控制循环。
                         if (slave.CoE != null)
                         {
                             try
                             {
-                                slave.CoE.SDOWrite(0x1C12, 0, new byte[] { 0 });
-                                slave.CoE.SDOWrite(0x1C12, 1, BitConverter.GetBytes((ushort)0x1600));
-                                slave.CoE.SDOWrite(0x1C12, 0, new byte[] { 1 });
-                                slave.CoE.SDOWrite(0x1C13, 0, new byte[] { 0 });
-                                slave.CoE.SDOWrite(0x1C13, 1, BitConverter.GetBytes((ushort)0x1A00));
-                                slave.CoE.SDOWrite(0x1C13, 0, new byte[] { 1 });
-                                Log($"轴{i + 1} PDO 重映 0x1C12=0x1600 / 0x1C13=0x1A00 (9/23) 完成");
+                                // SDOWrite 用返回值如实报成功/失败 (SDO abort 不抛异常); 全部成功才记"完成",
+                                // 否则后续仍由 PDO 尺寸自检做最终判定 (映射对不上会拒绝进 OP)。
+                                bool remapOk = true;
+                                remapOk &= slave.CoE.SDOWrite(0x1C12, 0, new byte[] { 0 });
+                                remapOk &= slave.CoE.SDOWrite(0x1C12, 1, BitConverter.GetBytes((ushort)0x1600));
+                                remapOk &= slave.CoE.SDOWrite(0x1C12, 0, new byte[] { 1 });
+                                remapOk &= slave.CoE.SDOWrite(0x1C13, 0, new byte[] { 0 });
+                                remapOk &= slave.CoE.SDOWrite(0x1C13, 1, BitConverter.GetBytes((ushort)0x1A00));
+                                remapOk &= slave.CoE.SDOWrite(0x1C13, 0, new byte[] { 1 });
+                                if (remapOk) Log($"轴{i + 1} PDO 重映 0x1C12=0x1600 / 0x1C13=0x1A00 (9/23) 完成");
+                                else Log($"轴{i + 1} PDO 重映存在写入失败 (驱动保持当前映射), 以 PDO 尺寸自检结果为准");
                             }
                             catch (Exception ex) { Log($"轴{i + 1} PDO 重映失败(将保持驱动默认): {ex.Message}"); }
                         }
 
-                        if (slave.HasDC) slave.ConfigureDC(1000000); // Sync0 = 1ms, CSP 必须 DC
-                        slave.CoE?.SDOWrite(0x10F1, 2, BitConverter.GetBytes((ushort)65535));
+                        // ② 脉冲当量必须来自驱动器实读 (CiA402), 不能拿界面值或任何默认值当机械真相:
+                        //      counts/输出轴转 = (0x608F:01 / 0x608F:02) × (0x6091:01 / 0x6091:02)
+                        //      mm/输出轴转     =  0x6092:01 / 0x6092:02 (进给常数, 单位由机械标定)
+                        //      脉冲/mm         =  counts/输出轴转 ÷ mm/输出轴转
+                        //    读失败 / 分母为 0 / 结果不合理 → 该轴 CPR 未知: 不做 mm 换算 (只显示脉冲),
+                        //    运行前由 btnRun 拒绝 mm 轨迹; 手填值只能在显式勾选 [手动覆盖] 时作为覆盖。
+                        if (TryReadPulsesPerMm(slave, out double ppmmRead, out string ppmmEvidence))
+                        {
+                            pulsesPerMmByAxis[i] = ppmmRead;
+                            pulsesSourceByAxis[i] = "实读";
+                            Log($"轴{i + 1} 脉冲当量实读: {ppmmEvidence}");
+                        }
+                        else
+                        {
+                            pulsesPerMmByAxis[i] = 0;
+                            pulsesSourceByAxis[i] = "";
+                            Log($"轴{i + 1} 脉冲当量未知: {ppmmEvidence} — 该轴不做 mm 换算 (只显示脉冲); " +
+                                "需要 mm 运动请先修好驱动器对象, 或显式勾选 [手动覆盖]");
+                        }
+
+                        if (slave.HasDC)
+                        {
+                            // Sync0 = 总线周期 (取自 master.LoopCycle, 上面时基硬门已确认 = 1ms; CSP 必须 DC)。
+                            // 下发失败要如实告警, 不能静默退化成 SM 事件同步。
+                            if (!slave.ConfigureDC(loopCycleNs))
+                                Log($"轴{i + 1} ConfigureDC({loopCycleNs}ns) 下发失败 (主站未就绪/无 DC), CSP 退化为 SM 事件同步");
+                        }
+                        else Log($"轴{i + 1} 无 DC 能力 → 未启用 Sync0 {loopCycleNs}ns, CSP 退化为 SM 事件同步 (连续插补精度不再满足)");
+                        // 可选调优对象: 驱动不支持时不应中断连接, 只如实记一条 (换驱动器按 ESI 核对)。
+                        if (slave.CoE != null && !slave.CoE.SDOWrite(0x10F1, 2, BitConverter.GetBytes((ushort)65535)))
+                            Log($"轴{i + 1} 0x10F1:02 (同步错误计数上限) 写入失败, 保持驱动默认");
                     }
 
-                    if (!newMaster.SetState(EcState.SafeOp)) { errorMsg = "SafeOp 失败"; return false; }
+                    if (!newMaster.SetState(EcState.SafeOp, out string safeOpErr)) { errorMsg = "SafeOp 失败: " + safeOpErr; return false; }
                     if (ct.IsCancellationRequested) { errorMsg = "已取消"; return false; }
 
                     // PDO 尺寸自检: 用驱动实际进程映像字节数核对结构体
@@ -1048,12 +1332,17 @@ namespace Panasonic_CNC_Interpolation
                     }
 
                     if (ct.IsCancellationRequested) { errorMsg = "已取消"; return false; }
-                    if (!newMaster.SetState(EcState.OP)) { errorMsg = "OP 失败"; return false; }
+                    if (!newMaster.SetState(EcState.OP, out string opErr)) { errorMsg = "OP 失败: " + opErr; return false; }
 
+                    // 主站进 OP ≠ 每个从站都进 OP: 逐轴如实报出, 不让"已连接"掩盖没进 OP 的轴。
+                    // OP 后首帧: 控制字 0 (未使能) + 目标 = 实际位置 (CSP 上电防跳变); 掉站轴跳过。
                     for (int i = 0; i < slaveCount; i++)
                     {
-                        ref var tOut = ref newMaster.Slaves[i].PDO.OutputsMapping<PA_Output>();
-                        ref readonly var tIn = ref newMaster.Slaves[i].PDO.InputsMapping<PA_Input>();
+                        var slave = newMaster.Slaves[i];
+                        if (!IsCleanOP(slave.State))
+                            Log($"警告: 轴{i + 1} 未进入 OP (State={slave.State}, AL={slave.ErrorCode}) — 该轴不能参与插补");
+                        if (!TryReadInput(newMaster, i, out PA_Input tIn)) continue;
+                        ref var tOut = ref slave.PDO.OutputsMapping<PA_Output>();
                         tOut.ControlWord = 0;
                         tOut.ModesOfOperation = 8;
                         tOut.TargetPosition = tIn.PositionActualValue;
@@ -1074,7 +1363,7 @@ namespace Panasonic_CNC_Interpolation
                 {
                     var cleanup = newMaster;
                     newMaster = null;
-                    _ = Task.Run(() => { try { cleanup.Close(); } catch (Exception cex) { System.Diagnostics.Debug.WriteLine($"[Connect] 后台清理异常: {cex.Message}"); } });
+                    _closeTask = Task.Run(() => { try { cleanup.Close(); } catch (Exception cex) { System.Diagnostics.Debug.WriteLine($"[Connect] 后台清理异常: {cex.Message}"); } });
                 }
                 if (master == null)
                 {
@@ -1092,13 +1381,22 @@ namespace Panasonic_CNC_Interpolation
             {
                 int physAddr;
                 try { physAddr = master.Slaves[i].ConfigAddr; } catch { physAddr = 0x1001 + i; }
+                // 初始位置读不到 (掉站/映像不可用) 按 0 起算并留日志: async void 里不能让它抛成未处理异常。
+                if (!TryReadInput(master, i, out PA_Input startIn))
+                    Log($"警告: 轴{i + 1} 初始实际位置读取失败 (掉站/输入映像不可用), 程序坐标暂按 0 起算");
                 var a = new AxisController(i, physAddr);
-                a.CurrentTarget = master.Slaves[i].PDO.InputsMapping<PA_Input>().PositionActualValue;
+                a.CurrentTarget = startIn.PositionActualValue;
                 a.Origin = a.CurrentTarget;
+                // 脉冲当量: 连接期实读结果 (0 = 未知)。界面手填不参与换算, 除非显式 [手动覆盖]。
+                a.PulsesPerMm = pulsesPerMmByAxis != null && i < pulsesPerMmByAxis.Length ? pulsesPerMmByAxis[i] : 0;
+                a.PulsesPerMmKnown = a.PulsesPerMm > 0;
+                a.PulsesPerMmFromDrive = a.PulsesPerMmKnown;
+                a.PulsesPerMmSource = pulsesSourceByAxis != null && i < pulsesSourceByAxis.Length ? pulsesSourceByAxis[i] : "";
                 list.Add(a);
             }
             axes = list.ToArray();
             AssignDefaultRoles();           // slave0=X slave1=Y slave2=Z
+            ApplyPulsesPerMmOverride();     // 实读优先; 只有勾选 [手动覆盖] 时才用界面值补实读失败的轴
 
             // 报警复位 (新会话清空历史 + 解锁)
             alarmMgr.Reset();
@@ -1155,8 +1453,9 @@ namespace Panasonic_CNC_Interpolation
                     GroupStop(ax, $"轴{si} 掉出 OP ({ns})");
                 }
             };
-            master.Events.EmergencyEvent += (mi, si, code, reg, b1, w1, w2) =>
+            master.Events.EmergencyEventDetailed += (s, e) =>
             {
+                ushort si = e.SlaveIndex; ushort code = e.ErrorCode; ushort reg = e.ErrorReg;
                 Log($"[紧急] 轴{si} 错误码: 0x{code:X4} reg=0x{reg:X2}");
                 int ax = si - 1; if (ax < 0 || ax >= axes.Length) return;
                 var sev = (reg & 0x30) != 0 ? AlarmSeverity.Fault : AlarmSeverity.Warning;
@@ -1254,14 +1553,25 @@ namespace Panasonic_CNC_Interpolation
                 // ① 设原点: 把各轴 Origin 设为当前实际位置 (PDO 线程内完成, 原子)
                 if (_segReorigin)
                 {
-                    _segReorigin = false;
                     for (int i = 0; i < arr.Length; i++)
                     {
-                        ref readonly var input = ref m.Slaves[arr[i].SlaveIndex].PDO.InputsMapping<PA_Input>();
-                        arr[i].Origin = input.PositionActualValue;
-                        arr[i].CurrentTarget = input.PositionActualValue;
-                        arr[i].GraceResetPending = true;
+                        // 逐轴隔离: 掉站/映像不可用的轴跳过 (I 区是掉站前最后一帧, 不能当原点),
+                        // 也不让单轴异常中断整拍。
+                        try
+                        {
+                            var slave = m.Slaves[arr[i].SlaveIndex];
+                            if (slave.IsLost) continue;
+                            ref readonly var input = ref slave.PDO.InputsMapping<PA_Input>();
+                            arr[i].Origin = input.PositionActualValue;
+                            arr[i].CurrentTarget = input.PositionActualValue;
+                            arr[i].GraceResetPending = true;
+                        }
+                        catch (Exception ex)
+                        {
+                            System.Diagnostics.Debug.WriteLine($"[PDO] 设原点: 轴{arr[i].SlaveIndex + 1} 输入不可用: {ex.GetType().Name}: {ex.Message}");
+                        }
                     }
+                    _segReorigin = false;
                 }
 
                 // ② 轨迹执行态复位
@@ -1321,16 +1631,28 @@ namespace Panasonic_CNC_Interpolation
                 _uiFeedMmMin = _v * 60.0;
 
                 // ④ 各轴: CiA402 握手 + (使能且有坐标时) 按角色把 mm 坐标 → 脉冲目标
-                int ppmm = _planPulsesPerMm;
                 for (int i = 0; i < arr.Length; i++)
                 {
                     var a = arr[i];
-                    ref readonly var input = ref m.Slaves[a.SlaveIndex].PDO.InputsMapping<PA_Input>();
+                    // 掉线预判 + 逐轴隔离: 掉站期间 I 区保留的是掉站前最后一帧, InputsMapping 会抛
+                    // PdoInputStaleException; 1ms 实时线程不能把异常当常态。本轴写安全控制字 0x0000
+                    // (Disable Voltage) 并保持最后目标, 不按轨迹继续写 0x607A; 其余轴本拍照常下发。
+                    if (!TryReadInput(m, a.SlaveIndex, out PA_Input input))
+                    {
+                        a.ServoEnabled = false;                 // 恢复后不自动重使能, 需人工 [故障复位]+[使能]
+                        WriteSafeOutput(m, a);
+                        if (!_groupStopLatched) GroupStop(a.SlaveIndex, $"轴{a.SlaveIndex + 1} 掉站/输入陈旧");
+                        continue;
+                    }
                     ref var output = ref m.Slaves[a.SlaveIndex].PDO.OutputsMapping<PA_Output>();
+
+                    // 本轴脉冲当量 (0x6092 进给常数可能各轴不同, 不能共用一个全局值)。
+                    // 未知 → 不驱动 (btnRun 已在运行前拦截; 这里再兜一层, 绝不拿猜值换算)。
+                    double ppmm = a.PulsesPerMm;
 
                     // 本轴目标 mm (按角色取 G 代码坐标分量); 禁用轴或无坐标 → 保持实际位置
                     double coordMm; bool drive;
-                    if (haveCoord && a.Role != AxisRole.禁用 && canAdvance)
+                    if (haveCoord && a.Role != AxisRole.禁用 && canAdvance && a.PulsesPerMmKnown && ppmm > 0)
                     {
                         drive = true;
                         switch (a.Role) { case AxisRole.X: coordMm = curX; break; case AxisRole.Y: coordMm = curY; break; default: coordMm = curZ; break; }
@@ -1351,7 +1673,7 @@ namespace Panasonic_CNC_Interpolation
                     int desired;
                     if (drive)
                     {
-                        long tgt = (long)a.Origin + (long)Math.Round(coordMm * (double)ppmm);
+                        long tgt = (long)a.Origin + (long)Math.Round(coordMm * ppmm);
                         if (tgt > int.MaxValue) { tgt = int.MaxValue; a.AlarmSoftLimit = true; }
                         else if (tgt < int.MinValue) { tgt = int.MinValue; a.AlarmSoftLimit = true; }
                         desired = (int)tgt;
@@ -1391,6 +1713,45 @@ namespace Panasonic_CNC_Interpolation
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"[PDO] 控制回调异常: {ex.Message}\n{ex.StackTrace}");
+            }
+        }
+
+        // 无异常读取一帧输入 (TxPDO)。掉站或映像不可用返回 false, 由调用方走本轴安全分支。
+        // 掉站判据直接用 Slave.IsLost —— 与 SDK InputsMapping 的掉线守卫 (IsInputFrameStale) 同源, 不另立阈值。
+        // 返回的是结构体拷贝, 不持有钉页 ref, 掉站后不会误当当前值使用。
+        static bool TryReadInput(DarraEtherCAT m, int slaveIndex, out PA_Input input)
+        {
+            input = default(PA_Input);
+            try
+            {
+                var slave = m.Slaves[slaveIndex];
+                if (slave.IsLost) return false;
+                input = slave.PDO.InputsMapping<PA_Input>();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[PDO] 轴{slaveIndex + 1} 输入读取失败: {ex.GetType().Name}: {ex.Message}");
+                return false;
+            }
+        }
+
+        // 掉站轴的安全输出: 输出区是主站自己的影子帧 (从站离线仍可写), 强制 0x0000 Disable Voltage;
+        // 目标保持最后一次下发值, 不拿掉站前最后一帧的实际位置反算 (防跳变)。
+        static void WriteSafeOutput(DarraEtherCAT m, AxisController a)
+        {
+            try
+            {
+                ref var output = ref m.Slaves[a.SlaveIndex].PDO.OutputsMapping<PA_Output>();
+                output.ControlWord = 0x0000;
+                output.ModesOfOperation = 8;
+                output.TargetPosition = a.CurrentTarget;
+                a.SnapTargetPosition = a.CurrentTarget;
+                a.SnapDriveState = "掉站";
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[PDO] 轴{a.SlaveIndex + 1} 安全输出写入失败: {ex.GetType().Name}: {ex.Message}");
             }
         }
 
@@ -1476,7 +1837,9 @@ namespace Panasonic_CNC_Interpolation
 
             if (a.FaultReset) { cw = 0x80; a.FaultReset = false; }
             else if (IsFault(sw)) { /* 等待故障复位 */ }
-            else if (!a.ServoEnabled) { a.CurrentTarget = input.PositionActualValue; a.Origin = drive ? a.Origin : input.PositionActualValue; }
+            // 未使能: 目标钳到实际位置 (无跳变)。程序零点 Origin 只由 [设原点] 改写 —— 不能在这里跟着
+            // 实际位置走, 否则每次去使能/急停都把程序坐标零点挪到停下的地方, 再运行整条轨迹整体偏移。
+            else if (!a.ServoEnabled) { a.CurrentTarget = input.PositionActualValue; }
             else if ((sw & 0x4F) == 0x00) { /* NotReadyToSwitchOn: 等待 */ }
             else if (IsSwitchOnDisabled(sw)) { cw = 0x06; a.CurrentTarget = input.PositionActualValue; }
             else if (IsReadyToSwitchOn(sw)) { cw = 0x07; a.CurrentTarget = input.PositionActualValue; output.TargetPosition = a.CurrentTarget; }
@@ -1510,7 +1873,6 @@ namespace Panasonic_CNC_Interpolation
                     int segIdx = _uiSegIdx, segTotal = _uiSegTotal;
                     double prog = _uiProgress, feed = _uiFeedMmMin;
                     bool running = _trajRunning, paused = _trajPaused;
-                    int ppmm = _planPulsesPerMm;
 
                     BeginInvoke(new Action(() =>
                     {
@@ -1526,10 +1888,17 @@ namespace Panasonic_CNC_Interpolation
                             var row = gridAxes.Rows[i];
                             row.Cells[COL_STATE].Value = a.SnapDriveState;
                             row.Cells[COL_SW].Value = $"0x{sw:X4}";
-                            double actMm = ppmm > 0 ? (a.SnapActualPosition - a.Origin) / (double)ppmm : 0;
-                            double tgtMm = ppmm > 0 ? (a.SnapTargetPosition - a.Origin) / (double)ppmm : 0;
-                            row.Cells[COL_ACTPOS].Value = $"{actMm:F3} ({a.SnapActualPosition})";
-                            row.Cells[COL_TGTPOS].Value = $"{tgtMm:F3}";
+                            // mm 显示用该轴自己的脉冲当量; 未知 → 只显示原始脉冲并标注, 不做任何兜底换算。
+                            double ppmm = a.PulsesPerMm;
+                            row.Cells[COL_ACTPOS].Value = ppmm > 0
+                                ? $"{(a.SnapActualPosition - a.Origin) / ppmm:F3} ({a.SnapActualPosition})"
+                                : $"{a.SnapActualPosition} (脉冲, 当量未知)";
+                            row.Cells[COL_TGTPOS].Value = ppmm > 0
+                                ? ((a.SnapTargetPosition - a.Origin) / ppmm).ToString("F3", CultureInfo.InvariantCulture)
+                                : "—";
+                            row.Cells[COL_PULSE].Value = a.PulsesPerMmKnown
+                                ? ppmm.ToString("F3", CultureInfo.InvariantCulture) + " " + a.PulsesPerMmSource
+                                : "未知";
                             row.Cells[COL_FE].Value = a.SnapFollowError.ToString();
                             row.Cells[COL_ENABLED].Value = a.ServoEnabled ? "ON" : "off";
 
@@ -1606,7 +1975,8 @@ namespace Panasonic_CNC_Interpolation
                 ushort act = DarraEtherCAT.GetGroupActualWKC(m.MasterNumber, 1);
                 if (exp > 0 && act < exp)
                 {
-                    // WKC 铁律: 有从站掉了 → 报警 + 由 slave.IsLost 逐轴定位, 不停 OP / 不改 exp / 不去使能正常轴
+                    // WKC 易错点: 实测 < 期望 = 有从站没响应。报警并由 slave.IsLost 逐轴定位;
+                    // 不要停 OP、不要改期望 WKC、不要去使能还在响应的轴。WKC=0 也不等于线缆断了。
                     _wkcMissConsec++;
                     var sev = _wkcMissConsec >= PDO_LOSS_FAULT ? AlarmSeverity.Fault : AlarmSeverity.Warning;
                     alarmMgr.Raise(-1, AlarmType.WKC短缺, sev, $"实测WKC {act} < 期望 {exp} (连续{_wkcMissConsec})");
@@ -1802,7 +2172,7 @@ namespace Panasonic_CNC_Interpolation
             _trajPaused = false;
             foreach (var a in axes) { a.ServoEnabled = false; a.FaultReset = false; }
             isRunning = false;
-            try { master?.Events.ProcessDataCyclicSync -= OnPdoCycle; } catch { }   // 退订 PDO 周期回调, 防 master 释放后回调仍访问 m.Slaves[...] → native UAF
+            try { if (master != null) master.Events.ProcessDataCyclicSync -= OnPdoCycle; } catch { }   // 退订 PDO 周期回调, 防 master 释放后回调仍访问 m.Slaves[...] → native UAF
 
             try { DarraEtherCAT.Logs.Updated -= OnLogUpdated; } catch (Exception ex) { Console.WriteLine($"[Disconnect] 取消日志订阅异常: {ex.Message}"); }
 
@@ -1813,7 +2183,7 @@ namespace Panasonic_CNC_Interpolation
             master = null;
             if (m != null)
             {
-                Task.Run(() =>
+                _closeTask = Task.Run(() =>
                 {
                     try { m.Close(); } catch (Exception ex) { Console.WriteLine($"[Disconnect] Close异常: {ex.Message}"); }
                 });
@@ -1821,6 +2191,7 @@ namespace Panasonic_CNC_Interpolation
 
             axes = new AxisController[0];
             _segs = new MotionSegment[0];
+            RefreshPulsesPerMmEcho();      // 断开后界面脉冲当量回到 0 = 未知 (不保留上次实读值)
             gridAxes.Rows.Clear();
 
             btnConnect.Enabled = true;
@@ -1884,7 +2255,7 @@ namespace Panasonic_CNC_Interpolation
             try { DarraEtherCAT.Logs.Updated -= OnLogUpdated; } catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[OnFormClosing] 取消日志订阅异常: {ex.Message}"); }
 
             isRunning = false;
-            try { master?.Events.ProcessDataCyclicSync -= OnPdoCycle; } catch { }   // 退订 PDO 周期回调, 防 master 释放后回调仍访问 m.Slaves[...] → native UAF
+            try { if (master != null) master.Events.ProcessDataCyclicSync -= OnPdoCycle; } catch { }   // 退订 PDO 周期回调, 防 master 释放后回调仍访问 m.Slaves[...] → native UAF
             JoinWorkers();
             try { DarraEtherCAT.Abort(); } catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[OnFormClosing] Abort 异常: {ex.Message}"); }
 
@@ -1894,6 +2265,8 @@ namespace Panasonic_CNC_Interpolation
             {
                 try { m.Close(); } catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[OnFormClosing] m.Close 异常: {ex.Message}"); }
             }
+            // [断开] 把 Close 放到后台线程执行: 这里等它收口, 否则进程退出会中途掐断 native teardown。
+            try { _closeTask?.Wait(3000); } catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[OnFormClosing] 等待后台 Close 异常: {ex.Message}"); }
             base.OnFormClosing(e);
         }
     }

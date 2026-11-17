@@ -82,8 +82,8 @@ namespace EtherCATRestore
                     Console.WriteLine($"[状态] 主站: {e.OldState} → {e.NewState}");
                 master.Events.SlaveStateChanged += (masterIdx, slaveIdx, oldState, newState) =>
                     Console.WriteLine($"[状态] 从站{slaveIdx}: {oldState} → {newState}");
-                master.Events.EmergencyEvent += (masterIdx, slaveIdx, code, reg, b1, w1, w2) =>
-                    Console.WriteLine($"[紧急] 从站{slaveIdx} 错误码: 0x{code:X4} 寄存器: 0x{reg:X4}");
+                master.Events.EmergencyEventDetailed += (s, e) =>
+                    Console.WriteLine($"[紧急] 从站{e.SlaveIndex} 错误码: 0x{e.ErrorCode:X4} 寄存器: 0x{e.ErrorReg:X4}");
                 master.Events.SlaveOffline += (slaveIdx) =>
                     Console.WriteLine($"[离线] 从站{slaveIdx} 已断开");
                 master.Events.SlaveOnline += (slaveIdx) =>
@@ -120,6 +120,13 @@ namespace EtherCATRestore
                         tick = 0;
                         for (int i = 0; i < n; i++)
                         {
+                            // 掉线从站的输入帧不可信: InputsMapping<T>() 在离线/陈旧时会抛 PdoInputStaleException,
+                            // 先按 IsLost 跳过并如实打印, 不让单个掉站打断整段 PDO 循环。
+                            if (master.Slaves[i].IsLost)
+                            {
+                                Console.WriteLine($"  轴{i + 1}: 已丢失 (IsLost) — 输入帧不可用, 跳过");
+                                continue;
+                            }
                             ref readonly var input = ref master.Slaves[i].PDO.InputsMapping<Slave1_InputPDO>();
                             Console.WriteLine($"  轴{i + 1}: SW=0x{input.StatusWord:X4} Err=0x{input.ErrorCode:X4} Pos={input.PositionActualValue}");
                         }

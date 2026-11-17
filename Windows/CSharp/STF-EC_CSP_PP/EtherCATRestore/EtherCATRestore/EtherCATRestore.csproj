@@ -10,7 +10,7 @@
     </PropertyGroup>
     <!-- SDK: NuGet.org 在线包 Darra.EtherCAT (含 native Darra.Core.dll, NuGet 自动复制) -->
     <ItemGroup>
-        <PackageReference Include="Darra.EtherCAT.Master" Version="2.9.140" />
+        <PackageReference Include="Darra.EtherCAT.Master" Version="2.13.16" />
     </ItemGroup>
     <!-- 复制 config.deni 到输出目录 -->
     <ItemGroup>

@@ -1,115 +1,149 @@
-# Darra EtherCAT Master — Examples
+# Darra EtherCAT Master — Official Examples
 
-**English** | **[中文](README.zh-CN.md)**
+**[Download the installer (Windows x64, master driver included)](https://download.darra.xyz/ethercat/client/Darra-EtherCAT-Setup.exe)** · [Website & docs](https://ethercat.darra.xyz/) · [中文](README.zh-CN.md) — nine runnable, real-hardware examples for the Darra EtherCAT Master SDK.
 
-**Official Website**: [https://ethercat.darra.xyz/](https://ethercat.darra.xyz/)
-
-Ready-to-run, real-hardware example projects for the **Darra EtherCAT Master** SDK. Every example is a **standalone project** — the required libraries (`DarraEtherCAT.dll` / `Darra.Core.dll`) and a sample network configuration (`config.deni`) are already bundled, so you do **not** need to build the SDK from source to run them.
+Every project here scans a real bus, brings CiA 402 drives to OP and exchanges cyclic PDO data. No simulator, no stub layer, no sample that only prints a number.
 
 ---
 
-## About the SDK
+## What you get
 
-Darra EtherCAT Master is a cross-platform EtherCAT master stack that covers the full workflow from network scanning to real-time cyclic process-data exchange.
+| The usual problem | What this gives you |
+|---|---|
+| You have to write an EtherCAT master and a kernel driver before the first motor turns | One installer: runtime, kernel-mode real-time driver, GUI and SDK. Install it and the bus is yours |
+| Every language binding is a different API with different semantics | Six SDKs — C, C++, C#, Java, Python, Rust — over one C core. Same calls, same state machine, same diagnostics |
+| Sample code that only works in the author's lab | Nine projects with real PDO maps, CiA 402 state machines, calibration notes and alarm handling, each with its own README |
+| `WKC is 0` and no idea which slave is the problem | Per-slave AL status with reason code, link/port state, WKC, DC sync, graded alarms |
 
-### Key Features
+---
 
-| Category | Features |
-|----------|----------|
-| Real-Time Data | PDO cyclic exchange with direct **struct mapping**, DC distributed clock (Sync0 / Sync1) |
-| Mailbox Protocols | CoE (SDO), FoE (firmware update), EoE (Ethernet tunnel), SoE, AoE, VoE |
-| Application Profiles | CiA 402 (servo / stepper), CiA 401 (digital / analog I/O), MDP (modular devices) |
-| Safety | FSoE (Safety over EtherCAT) |
-| Reliability | Mode 2 dual-NIC line redundancy, hot-plug detection & auto-recovery |
-| Configuration | ENI / DENI import-export, ESI management, automatic startup-SDO download |
-| State Machine | Init / PreOp / SafeOp / OP with full transition control |
-| Diagnostics | Per-slave AL status, link/port state, WKC, DC-sync, severity-graded alarms |
+## Quick start
 
-### Supported Platforms
+1. **Install.** Run [Darra-EtherCAT-Setup.exe](https://download.darra.xyz/ethercat/client/Darra-EtherCAT-Setup.exe) on Windows x64. It installs the runtime, the driver and the GUI. Reboot if it asks.
+2. **Give the master a dedicated NIC.** In the Darra GUI, bind the master protocol to the network adapter that goes to your drives — never your office/Internet adapter. Turn off RSS, interrupt moderation and energy saving on that adapter.
+3. **Scan and export.** Scan the bus in the GUI. Slaves appear in daisy-chain order. Export `config.deni` — it captures the NIC, the slave topology and the exact PDO/FMMU startup commands. It is not hand-editable.
+4. **Build an example.** Open `Windows/CSharp/Ezi-SERVO2_CSP_PP/Ezi-SERVO2 Test.csproj` in Visual Studio 2022 (platform **x64**). NuGet restores `Darra.EtherCAT.Master` (if restore cannot find the pinned version, see [Known limitations](#known-limitations)); `VMProtectSDK64.dll` is copied by `Directory.Build.targets` from the copy tracked in this repo.
+5. **Run as Administrator** (raw Ethernet frames need elevation), drop your `.deni` where the example's README says, then **Connect → Enable → move**.
 
-| Platform | Transport | Notes |
-|----------|-----------|-------|
-| Windows x64 | WDK kernel driver | High performance, low latency |
-| Linux x64 | Raw Socket | User mode, requires root |
-| Linux x64 | LKM kernel module | High performance, low latency |
-
-### Supported Languages
-
-| Language | Interface | Status |
-|----------|-----------|--------|
-| C# (.NET Framework 4.7.2 / .NET 8+) | `DarraEtherCAT.dll` managed library | Released |
-| C / C++ | `Darra.Core.dll` native API | Released |
-| Python | ctypes / cffi bindings | Planned |
-
-> The examples in this repository are currently **C# on Windows**. C++ and Linux examples are on the way.
+> The bus is real. Nothing moves until you explicitly enable a drive, target positions start at the current actual position, and jog is dead-man — release the button and the axis stops.
 
 ---
 
 ## Examples
 
-All Windows examples are WinForms apps targeting **.NET Framework 4.7.2 (x64)** and reference the `Darra.EtherCAT.Master` NuGet package. They drive **real motors** over EtherCAT.
+All nine are **C# / .NET Framework 4.7.2 / Windows x64** WinForms projects; `FurutaPendulum` and `RobotToolChanger` also run headless as a CLI, sharing one control layer with their UI.
 
-| Example | Device | Mode | Axes | What it shows |
-|---------|--------|------|------|---------------|
-| [Ezi-SERVO2_CSP_PP](Windows/CSharp/Ezi-SERVO2_CSP_PP/) | Ezi-SERVO2 servo (FASTECH) | CSP + PP | 1 | CiA 402 state machine, jog, absolute / relative positioning, homing |
-| [STF-EC_CSP_PP](Windows/CSharp/STF-EC_CSP_PP/) | STF-EC stepper (MOONS') | CSP + PP | Multi (auto) | Multi-axis overview table, global + per-axis control; one DENI also supports PV / CSV / HM / vendor mode |
-| [STF-EC_ECam](Windows/CSharp/STF-EC_ECam/) | STF-EC stepper (MOONS') | CSP (Electronic Cam) | Multi (auto) | Virtual master + cam curves (sine / cycloid / linear) + per-axis phase offset, group-stop alarms |
-| [STF-EC_SyncAxis](Windows/CSharp/STF-EC_SyncAxis/) | STF-EC stepper (MOONS') | CSP (Electronic Gear) | Multi (auto) | Virtual master + per-axis gear ratio (1:1 lockstep, N:1 gearing), sync alarms |
-| [Panasonic_CNC_Interpolation](Windows/CSharp/Panasonic_CNC_Interpolation/) | Panasonic MINAS A6B servo | CSP (Interpolation) | Multi (X/Y/Z) | Linear G01 + circular G02/G03 interpolation, trapezoidal / S-curve accel, look-ahead, 2D path preview |
-| [Panasonic_ConveyorSync](Windows/CSharp/Panasonic_ConveyorSync/) | Panasonic MINAS A6B servo | CSP (Master-Slave) | Multi (auto) | Virtual / encoder master + per-axis gear/phase follow, touch-probe material tracking, flying pick |
+| Example | Hardware | What it demonstrates | Difficulty |
+|---|---|---|---|
+| [Ezi-SERVO2_CSP_PP](Windows/CSharp/Ezi-SERVO2_CSP_PP/) | Ezi-SERVO2 servo (FASTECH) | Single axis, CiA 402: state machine, jog, absolute / relative positioning, homing | Starter |
+| [HCFA_X3E_QuarterTurn](Windows/CSharp/HCFA_X3E_QuarterTurn/) | HCFA X3E (reference drive) | Canonical servo bring-up: Connect (SafeOp) → Enable (`06→07→0F` → OP) → 250 ms quarter turn at **500 µs** | Starter\* |
+| [STF-EC_CSP_PP](Windows/CSharp/STF-EC_CSP_PP/) | STF-EC stepper (MOONS') | Multi-axis CSP + PP; the UI sizes itself from the scanned slave count | Intermediate |
+| [STF-EC_SyncAxis](Windows/CSharp/STF-EC_SyncAxis/) | STF-EC stepper (MOONS') | Electronic gear: virtual master + per-axis ratio, 1:1 lockstep | Intermediate |
+| [STF-EC_ECam](Windows/CSharp/STF-EC_ECam/) | STF-EC stepper (MOONS') | Electronic cam: sine / cycloid / linear curves + per-axis phase offset, group-stop alarms | Advanced |
+| [Panasonic_CNC_Interpolation](Windows/CSharp/Panasonic_CNC_Interpolation/) | Panasonic MINAS A6B | G01 line and G02/G03 arc interpolation, trapezoidal / S-curve accel, look-ahead, 2D path preview | Advanced |
+| [Panasonic_ConveyorSync](Windows/CSharp/Panasonic_ConveyorSync/) | Panasonic MINAS A6B | Master-slave conveyor sync, Touch-Probe material tracking, flying pick | Advanced |
+| [FurutaPendulum](Windows/CSharp/FurutaPendulum/) | GCAN-8200 MDP coupler + GC1602 counter + CiA 402 stepper | Rotary inverted pendulum: energy swing-up → cascade-PID balance at **500 µs**, closed on an encoder that shares the bus with the axis | Advanced |
+| [RobotToolChanger](Windows/CSharp/RobotToolChanger/) | 6-axis CiA 402 arm + pluggable tool modules | Per-module identity check (VID/PID/REV/SN + CoE `0x1018`), module loss or WKC deficit latches the safety interlock | Advanced |
 
-**Motion-mode primer**
+\* `HCFA_X3E_QuarterTurn` is the in-repo DEV/SOURCE sample: it builds with `ProjectReference` against the SDK source tree and needs `/p:DarraCoreManifest=...`, so it does not build from a clean clone. See [Known limitations](#known-limitations).
 
-- **CSP** (Cyclic Synchronous Position, `0x6060 = 8`): the master computes and sends a fresh target position **every bus cycle**; the drive only follows. Requires **DC Sync0** (1 ms). This is the basis for interpolation, electronic cam, and electronic gear.
-- **PP** (Profile Position, `0x6060 = 1`): the master sends one target + profile velocity; the **drive** generates the trapezoidal trajectory internally. Free-Run, no DC needed — ideal for point-to-point moves.
-- **Electronic Cam** builds on CSP: a virtual master phase drives each slave through a cam curve `s = f(phase)`.
-- **Electronic Gear** is the linear special case of the cam: slave position = master position × ratio.
-- **Trajectory interpolation** builds on CSP: the master computes multi-axis coordinates along a blended path every cycle (line / arc) with accel planning (trapezoidal / S-curve) and corner look-ahead (CNC milling / laser cutting / 3D printing).
-- **Master-slave sync + material tracking**: a virtual / encoder master drives multiple conveyors that follow by gear/phase; products are latched by Touch Probe, tracked downstream, and picked on-the-fly when they reach the pick zone (sortation / line hand-off).
-
-The multi-axis STF-EC examples size their UI from the **actually scanned** slave count (`master.SlaveCount`); the bundled `config.deni` contains **5 STF-EC** slaves but the code adapts automatically to whatever topology you load.
+**Motion modes covered**: CSP (target position every bus cycle), PP (drive-generated profile), electronic cam, electronic gear, multi-axis interpolation, and master-slave material tracking. Each example's README explains the PDO layout, the SDK calls it uses and how to calibrate it.
 
 ---
 
-## Getting Started (Windows / C#)
+## The SDK behind the examples
 
-> **Full deployment / master-driver install / drive setup (PANATERM) / config.deni export / calibration (pulses-per-mm, soft limits, gear ratio, pick-zone) + a "two motors from scratch" bring-up are in [COMMISSIONING.md](COMMISSIONING.md).**
+### Protocols
 
-1. **Open** the example's `.csproj` in Visual Studio (platform target is fixed to **x64** — the native `Darra.Core.dll` is x64 only).
-2. **Build.** NuGet restores `Darra.EtherCAT.Master`; the bundled `config.deni` and native DLLs are copied to `bin\Debug\`.
-3. **Run as Administrator** (raw Ethernet frame access requires elevation).
-4. **Connect** — the app walks Init → PreOp → SafeOp → OP, enables DC where needed, and lists the axes.
-5. **Enable** a drive (CiA 402 handshake `0x06 → 0x07 → 0x0F`), then jog / position / cam / gear as the example allows.
+| Category | Supported |
+|---|---|
+| Mailbox | CoE (SDO), FoE (firmware update), EoE (Ethernet tunnel), SoE, AoE, VoE |
+| Application profiles | CiA 402 (servo / stepper), CiA 401 (digital and analog I/O), MDP (modular devices) |
+| Safety | FSoE (Safety over EtherCAT) |
+| Cyclic | PDO with direct struct mapping, DC distributed clock (Sync0 / Sync1) |
 
-> **Use your own topology**: replace the bundled `config.deni` with one **exported from the Darra Master GUI** after scanning your real slaves. `config.deni` is not hand-editable — it carries an SHA-256 checksum plus byte-exact PDO / FMMU startup commands that must match the real devices. Keep the STF-EC **default PDO assignment** (RxPDO 29 B / TxPDO 35 B); if you change the mapping, update the `STF_Output` / `STF_Input` structs in `MainForm.cs` accordingly.
+### Reliability and diagnostics
 
-### Safety
+| Category | Supported |
+|---|---|
+| Topology | Line, ring with Mode 2 dual-NIC cable redundancy, hot-plug detection and automatic recovery |
+| State control | Init / PreOp / SafeOp / OP with full transition control and rollback on failure |
+| Configuration | ENI / DENI import and export, ESI management, automatic startup-SDO download |
+| Diagnostics | Per-slave AL status with reason code, link and port state, WKC, DC sync, severity-graded alarms |
 
-Every example is **safe on power-up**: nothing moves until you explicitly enable a drive, and target positions are initialized to the current actual position (no jump). Jog is dead-man (release = stop). Fault-grade alarms in the multi-axis examples trigger a **group stop + latch** to protect coupled mechanisms.
+### Languages
+
+One C core, six bindings, the same API semantics in each.
+
+| Language | Minimum version | Entry point |
+|---|---|---|
+| C | C99 | `ethercat.h` function API |
+| C++ | C++17 | RAII class wrappers |
+| C# | .NET Framework 4.7.2 / .NET 6+ | `DarraEtherCAT` class |
+| Java | JDK 11+ | `EtherCATMaster` class (JNA) |
+| Python | 3.8+ | `EtherCATMaster` class (ctypes) |
+| Rust | 1.70+ | `EtherCATMaster` struct (FFI) |
+
+The C# package is on NuGet as [Darra.EtherCAT.Master](https://www.nuget.org/packages/Darra.EtherCAT.Master).
 
 ---
 
-## Directory Structure
+## Troubleshooting
 
-Examples are organized as **Platform › Language › Example**:
+**The bus scans, but no slave shows up.**
+Frame left the port and did not come back the same way — that means the link is up. The problem is almost always on the receive side: the master protocol is not actually bound to that NIC, or the adapter is dropping non-IP frames. Check the binding in the GUI, disable RSS / interrupt moderation / energy saving on the adapter, and use a dedicated NIC rather than a USB or shared one.
+
+**A slave stays in SafeOp or never reaches OP.**
+Read its AL status code instead of guessing. The master reports the per-slave reason; the usual causes are a PDO mapping mismatch against the ESI, a missing startup SDO, or a DC setting that does not match the drive.
+
+**Cyclic WKC stays 0.**
+Check the cycle time before anything else. Some drives — the HCFA X3E in these examples is one — do not answer at 1 ms and need **500 µs**. Also confirm the working counter expectation matches the configured PDOs.
+
+**"Access denied" or the NIC cannot be opened.**
+Run the example as Administrator, and make sure no other process (another master, Wireshark in capture mode) holds the adapter.
+
+**Do I need a specific brand of NIC?**
+No, but it must be a real PCIe/USB Ethernet controller that the Darra driver supports, and it must be dedicated to EtherCAT. Do not share it with Windows networking.
+
+---
+
+## Repository layout
 
 ```
-Darra_EtherCAT_Case/
-├── README.md / README.zh-CN.md
-└── Windows/
-    └── CSharp/
-        ├── Ezi-SERVO2_CSP_PP/    # single-axis servo, CSP + PP
-        ├── STF-EC_CSP_PP/        # multi-axis stepper, CSP + PP
-        ├── STF-EC_ECam/          # multi-axis electronic cam (CSP)
-        ├── STF-EC_SyncAxis/      # multi-axis electronic gear (CSP)
-        ├── Panasonic_CNC_Interpolation/  # multi-axis CNC trajectory interpolation (CSP, Panasonic A6B)
-        └── Panasonic_ConveyorSync/       # conveyor master-slave sync + material tracking (CSP, Panasonic A6B)
+Windows/CSharp/
+├── Directory.Build.targets         # shared build contract (copies the VMProtect runtime)
+├── 第三方运行库/                    # VMProtect runtime required by Darra.Core.dll
+├── HCFA_X3E_QuarterTurn/           # reference drive bring-up, 500 µs
+├── Ezi-SERVO2_CSP_PP/              # single-axis servo, CSP + PP
+├── STF-EC_CSP_PP/                  # multi-axis stepper, CSP + PP
+├── STF-EC_ECam/                    # multi-axis electronic cam
+├── STF-EC_SyncAxis/                # multi-axis electronic gear
+├── Panasonic_CNC_Interpolation/    # multi-axis CNC interpolation
+├── Panasonic_ConveyorSync/         # conveyor master-slave + material tracking
+├── FurutaPendulum/                 # inverted pendulum: MDP counter + CSP stepper
+└── RobotToolChanger/               # 6-axis tool changer with latched interlock
 ```
 
-Each example folder has its **own README** with device info, PDO mapping, the SDK APIs it uses, alarm/diagnostics behavior, and step-by-step operation.
+`COMMISSIONING.md` covers the parts that are the same for every example: wiring, driver install, drive configuration, exporting `config.deni`, and calibration (pulses per unit, soft limits, gear ratio, pick zone).
 
 ---
 
-## License & Support
+## Known limitations
 
-These examples are provided as reference code for the Darra EtherCAT Master SDK. For SDK documentation, downloads, and support, visit **[ethercat.darra.xyz](https://ethercat.darra.xyz/)**.
+- **The pinned NuGet version is newer than the public feed.** The projects reference `Darra.EtherCAT.Master` 2.13.14 / 2.13.16, while nuget.org currently publishes up to **2.13.2**. Until the newer package is published, either lower the `PackageReference` version to one that exists on nuget.org, or point NuGet at the SDK's local package folder. Restore reports `NU1101` otherwise.
+- **Windows x64 only for now.** The Linux runtime is in development and not released.
+- **`HCFA_X3E_QuarterTurn` does not build from a clean clone.** It is kept as the reference for the default drive but references the SDK source tree via `ProjectReference` and requires `/p:DarraCoreManifest=...`. Start from one of the NuGet-based examples instead.
+- **Example-level READMEs are written in Chinese.** This file and `COMMISSIONING.md` are English/Chinese.
+- **Some examples ship a lab-rig `config.deni`.** It encodes our rig's NIC, MAC and slave order and will not work on your machine — always export your own from the GUI.
+- **`bin/` folders contain Debug output from an older SDK build.** They are kept from an earlier release; rebuild from source rather than running them.
+
+---
+
+## Links
+
+- **Download (Windows x64, driver included):** <https://download.darra.xyz/ethercat/client/Darra-EtherCAT-Setup.exe>
+- **Website and documentation:** <https://ethercat.darra.xyz/>
+- **C# SDK on NuGet:** <https://www.nuget.org/packages/Darra.EtherCAT.Master>
+- **Commissioning guide:** [COMMISSIONING.md](COMMISSIONING.md)
+
+These examples are reference code for the Darra EtherCAT Master SDK. They do not replace a hard-wired emergency stop, STO, or the commissioning procedure your drive vendor requires.

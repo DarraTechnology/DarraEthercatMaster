@@ -1,0 +1,51 @@
+<Project>
+  <!--
+    Darra EtherCAT Master · Windows C# 开源案例共享构建契约
+    ========================================================
+    为什么需要：未加壳的 Darra.Core.dll（Debug 原生批次，以及签名轨道里的部分核心）
+    在 PE 导入表里静态依赖 VMProtectSDK64.dll。输出目录缺这个运行库时，宿主进程
+    LoadLibrary("Darra.Core.dll") 直接返回 126（找不到模块），案例一启动就失败。
+
+    为什么放在案例侧：NuGet 包的 buildTransitive 只把 runtimes\win-x64\native\Darra.Core.dll
+    拷进输出目录。VMProtectSDK64.dll 在 2.13.9 包里其实同目录也带了一份，但包的 targets
+    不拷它；net8 案例用的是 RuntimeIdentifiers（复数、不带具体 RID），构建期本就不落
+    native 资产；ProjectReference 案例（HCFA X3E）连包都没有。所以由案例统一补齐，
+    Debug / Release 行为一致。
+
+    运行库来源（按优先级，命中即用）：
+      ① 案例树自带（首选，随 git 入库）
+         第三方运行库\VMProtectSDK64.dll
+         —— 用户 2026-11-15 裁定：仓库私有，二进制允许入库，干净克隆即可编译，
+            不再要求每台机器先去别处捞这份 DLL。.gitignore 末尾有唯一的白名单例外。
+      ② 回退：仓库原生 SDK 自带的 VMP 分发包
+         ..\..\..\Darra_EtherCAT_Drive\main\core\utils\VMProtectSDK64.dll
+         （与 VMProtectSDK64.lib、VMProtectSDK.h 同目录，Core 就是链接这份库编出来的；
+           与签名轨道 03_Signed\Core\VMProtectSDK64.dll 同源同 SHA256）
+      ①② 都没有时构建直接失败，错误文案会同时给出这两个路径，不做任何路径猜测。
+
+    约束：
+      · 只对真正消费 Darra SDK 的案例生效（输出目录已有 DarraEtherCAT.dll）
+      · 不在案例输出目录以外的任何位置写副本
+      · DesignTimeBuild 期间不执行
+  -->
+  <PropertyGroup>
+    <DarraSamplesVMProtectRuntimeBundled>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)第三方运行库\VMProtectSDK64.dll'))</DarraSamplesVMProtectRuntimeBundled>
+    <DarraSamplesVMProtectRuntimeSdkTree>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\Darra_EtherCAT_Drive\main\core\utils\VMProtectSDK64.dll'))</DarraSamplesVMProtectRuntimeSdkTree>
+    <!-- 显式传入 $(DarraSamplesVMProtectRuntimeSource) 可覆盖（如临时验证某一份），
+         未传时按 ① → ② 顺序取第一个存在的。 -->
+    <DarraSamplesVMProtectRuntimeSource Condition="'$(DarraSamplesVMProtectRuntimeSource)' == '' And Exists('$(DarraSamplesVMProtectRuntimeBundled)')">$(DarraSamplesVMProtectRuntimeBundled)</DarraSamplesVMProtectRuntimeSource>
+    <DarraSamplesVMProtectRuntimeSource Condition="'$(DarraSamplesVMProtectRuntimeSource)' == '' And Exists('$(DarraSamplesVMProtectRuntimeSdkTree)')">$(DarraSamplesVMProtectRuntimeSdkTree)</DarraSamplesVMProtectRuntimeSource>
+  </PropertyGroup>
+
+  <Target Name="DarraSamplesCopyVMProtectRuntime"
+          AfterTargets="Build"
+          Condition="'$(DesignTimeBuild)' != 'true' And Exists('$(TargetDir)DarraEtherCAT.dll')">
+    <Error Condition="!Exists('$(DarraSamplesVMProtectRuntimeSource)')"
+           Text="[Darra 案例] 找不到 VMProtectSDK64.dll。Darra.Core.dll 静态依赖它，缺它案例启动会 LoadLibrary 126。已查找以下两个位置：① 案例树自带 $(DarraSamplesVMProtectRuntimeBundled)（随 git 入库，首选，缺失说明检出被删或 .gitignore 白名单被改）；② 回退 原生 SDK 分发目录 $(DarraSamplesVMProtectRuntimeSdkTree)（与 VMProtectSDK64.lib 同目录）。两处都没有时请从官方安装包 / 发布包取一份放到 ①。" />
+    <Copy SourceFiles="$(DarraSamplesVMProtectRuntimeSource)"
+          DestinationFiles="$(TargetDir)VMProtectSDK64.dll"
+          SkipUnchangedFiles="true" />
+    <Message Importance="normal"
+             Text="[Darra 案例] VMProtect 运行库已就位：$(TargetDir)VMProtectSDK64.dll" />
+  </Target>
+</Project>

@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk.WindowsDesktop">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RootNamespace>RobotToolChanger</RootNamespace>
+    <AssemblyName>RobotToolChanger</AssemblyName>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <!-- net472 exe 在 Windows 上会被 SDK 推断成 win7-x64，与 Darra.EtherCAT.Master 的
+         win-x64 合同不符（构建前硬失败）。显式钉死 win-x64 既过合同校验，也是包内
+         runtimes\win-x64 原生载荷解析的前提。 -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <OutputPath>bin\x64\$(Configuration)\$(TargetFramework)\</OutputPath>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <!-- 与 NuGet 包 Darra.EtherCAT.Master 同版本；PackageReference 由 version/sync-versions.ps1
+         [4b] 统一同步，此处三元组必须手工跟随同一版本（version 开关会读它）。 -->
+    <Version>2.13.9</Version>
+    <AssemblyVersion>2.13.9.0</AssemblyVersion>
+    <FileVersion>2.13.9.0</FileVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationHighDpiMode>DpiUnaware</ApplicationHighDpiMode>
+    <IsPackable>false</IsPackable>
+    <IsPublishable>false</IsPublishable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Darra.EtherCAT.Master" Version="2.13.16" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- ConfigShape 用 JavaScriptSerializer 走一遍 JSON 结构，挑出本案例不认识的键；
+         net472 自带该程序集，不新增任何 NuGet 依赖。 -->
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Update="EtherCATRestore\放置GUI导出的config.deni到这里.txt">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
+    </None>
+    <None Update="EtherCATRestore\**\*.deni">
+      <CopyToOutputDirectory>Never</CopyToOutputDirectory>
+      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
+    </None>
+    <None Update="tool_changer.sample.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
+</Project>

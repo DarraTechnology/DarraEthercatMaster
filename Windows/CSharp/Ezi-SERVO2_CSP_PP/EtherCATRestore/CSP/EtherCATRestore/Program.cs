@@ -76,8 +76,8 @@ namespace EtherCATRestore
                     Console.WriteLine($"[状态] 从站{slaveIdx}: {oldState} → {newState}");
 
                 // 紧急事件 (从站发送 Emergency 报文)
-                master.Events.EmergencyEvent += (masterIdx, slaveIdx, code, reg, b1, w1, w2) =>
-                    Console.WriteLine($"[紧急] 从站{slaveIdx} 错误码: 0x{code:X4} 寄存器: 0x{reg:X4}");
+                master.Events.EmergencyEventDetailed += (s, e) =>
+                    Console.WriteLine($"[紧急] 从站{e.SlaveIndex} 错误码: 0x{e.ErrorCode:X4} 寄存器: 0x{e.ErrorReg:X4}");
 
                 // 从站离线/上线 (热插拔)
                 master.Events.SlaveOffline += (slaveIdx) =>

@@ -15,19 +15,14 @@ using static DarraEtherCAT_Master.LogCategory;
 namespace STF_EC_ECam
 {
     // ==================== STF-EC 步进驱动器 PDO (CiA 402, Profile 402) ====================
-    // 厂商: Shanghai AMP&MOONS' Automation (VendorId 0x00000168)
-    // 型号: STF-EC (ProductCode 0x02)
-    //
-    // 本例为 *电子凸轮 (Electronic Cam)* 演示 — 轴数由 config.deni 实际扫描到的从站数量决定
-    // (master.SlaveCount), 所有 STF-EC 共用同一 PDO 结构。提供的 config.deni 含 5 个 STF-EC。
-    //
-    // 字节布局来自 config.deni 实测 (字段顺序必须与 PDO 条目逐字节一致, 不可调换):
-    //   RxPDO 输出 = 29 字节 (0x1600~0x1603)
-    //   TxPDO 输入 = 35 字节 (0x1A00~0x1A03, 含 4 个 Touch Probe 位置值)
-    //
-    // 电子凸轮: 一根虚拟主轴 (masterPhase 在 [0,1) 循环), 各轴为凸轮从轴 —— 从轴目标位置
-    // = Base + Cam(曲线, masterPhase + 该轴相位偏移) * 行程。本例只用 CSP (Mode=8) 跟随,
-    // 不使用 PP。每个从站 ConfigureDC 启用 Sync0 (1ms), 0x6060 = 8。
+    // 通用伺服启动参考 (CiA 402 / PDO / DENI, 本例为鸣志 STF-EC 电子凸轮):
+    // DENI: 不可手工编辑, 须主站 GUI 扫描真实从站后导出。轴数 = master.SlaveCount。
+    // PDO:  Pack=1; 字段顺序必须与 DENI 条目逐字节一致。RxPDO 29 / TxPDO 35 字节;
+    //       注意 0x1A00 错误码在前、状态字在后。出厂默认 PDO 往往偏短, PreOp 须经 CoE 重映 0x1C12/0x1C13。
+    // CiA402: 控制字 0x6040 走 0x06→0x07→0x0F, 故障复位 0x80; 连接后不自动使能; 未使能时目标=实际。
+    //   组停走受控停: 0x0002 Quick Stop (按驱动 0x6085 斜坡) → QuickStopActive → 0x0000 Disable Voltage 回 SwitchOnDisabled。
+    // 电子凸轮必须 CSP (0x6060=8) + DC Sync0 (= 总线周期, 随 master.LoopCycle): 每周期写 0x607A, 轨迹由主站算。PP 是点到点, 给不出凸轮形状。
+    // 从轴目标 = Base + Cam(曲线, masterPhase + 相位偏移) * 行程; 挂载一刻快照 Base, 防跳变。
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct STF_Output  // 29 字节 (RxPDO 0x1600+0x1601+0x1602+0x1603)
@@ -132,7 +127,14 @@ namespace STF_EC_ECam
         }
 
         public void Enqueue(Action a) => _pending.Enqueue(a);          // 事件回调线程用
-        public void DrainPending() { while (_pending.TryDequeue(out var a)) { try { a(); } catch { } } }
+        public void DrainPending()
+        {
+            while (_pending.TryDequeue(out var a))
+            {
+                try { a(); }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[AlarmManager] 待办动作异常: {ex.GetType().Name}: {ex.Message}"); }
+            }
+        }
 
         public void Snapshot(out int activeCount, out int activeFaults, out AlarmSeverity worst, out string topMsg)
         {
@@ -216,6 +218,16 @@ namespace STF_EC_ECam
         // CSP 内部目标 (仅 PDO 线程访问)
         public int CurrentTarget;
 
+        // CPR = 输出轴每圈计数 (连接期 SDO 实读: 厂商 0x2604:00 优先, 否则 CiA402 0x608F × 0x6091 换算); -1 = 未知, 只显示原始计数
+        public int CprCounts = -1;
+
+        // 受控停 (仅 PDO 线程访问; 请求位由其它线程置 volatile):
+        // 0x0002 Quick Stop 按驱动 0x6085 斜坡减速 → 状态字确认 QuickStopActive → 0x0000 Disable Voltage 回 SwitchOnDisabled。
+        public volatile bool ControlledStopRequest;
+        public int ControlledStopPhase;
+        public int ControlledStopCyclesLeft;
+        public volatile bool ControlledStopTimeoutPending;   // 超时日志交 50ms 线程输出 (回调内不拼字符串)
+
         // —— 同步监控 / grace (PDO 线程拥有写) ——
         public long SyncStartCycle;             // 本轴 grace 起算周期; 0=未就绪
         public volatile bool GraceResetPending; // UI 改挂载/曲线/行程/启动凸轮 → 下周期重置 grace
@@ -241,7 +253,7 @@ namespace STF_EC_ECam
         DarraEtherCAT master;
         volatile bool isRunning = false;
         private CancellationTokenSource _connectCts;
-        Thread _pdoThread, _statusThread;       // 工作线程引用: 断开/关闭前先 Join 再 Close, 防 native UAF
+        Thread _statusThread;       // UI 刷新线程引用: 断开/关闭前先 Join 再 Close, 防 native UAF (PDO 控制改用 SDK 周期回调, 不再用工作线程)
 
         volatile AxisController[] axes = new AxisController[0];   // 引用字段 volatile: 后台线程读引用快照的可见性保证
         int _selectedAxisIndex = 0;
@@ -263,7 +275,20 @@ namespace STF_EC_ECam
         private int _processedLogCount;
         private readonly object _logProcLock = new object();   // OnLogUpdated 可能并发触发 → 串行化 _processedLogCount
 
-        const int PULSES_PER_REV = 10000;          // STF-EC 默认细分 (0x2604 Steps per Rev), 角度换算用
+        // CPR 不硬编码: 连接时逐轴 SDO 实读 0x2604:00 (Steps per Rev); 读不到才走 CiA402 0x608F × 0x6091 换算。
+        // 读不到 = CPR 未知, 位置列显示原始计数并标注, 不做角度换算。
+
+        // —— 时间基准 ——
+        // 电子凸轮对总线周期极敏感: 相位推进 / DC Sync0 / grace·去抖·受控停的 ms 判据
+        // 全部按 master.LoopCycle (ns) 换算, 不写死 1ms。连接时读一次存 _loopCycleNs。
+        const int CONTROL_PERIOD_FALLBACK_NS = 1000000;   // 仅在 LoopCycle 读不到时按 1ms 兜底
+        const int GRACE_MS = 200;                        // 启动凸轮/改曲线·行程/刚使能后宽限
+        const int FE_CONSEC_MS = 50;                     // 跟随误差去抖窗口
+        const int CONTROLLED_STOP_TIMEOUT_MS = 2000;     // 受控停有界等待
+        int _loopCycleNs = CONTROL_PERIOD_FALLBACK_NS;   // 总线周期 (连接时取 master.LoopCycle)
+        int _graceCycles = GRACE_MS;                     // 由 _loopCycleNs 换算 (1ms → 200 拍)
+        int _feConsecN = FE_CONSEC_MS;                   // 由 _loopCycleNs 换算
+        int _controlledStopTimeoutCycles = CONTROLLED_STOP_TIMEOUT_MS;
 
         // 轴总览表列索引
         const int COL_SEL = 0, COL_AXIS = 1, COL_ADDR = 2, COL_ENGAGE = 3, COL_PHASE = 4,
@@ -278,12 +303,12 @@ namespace STF_EC_ECam
         const int ACOL_TIME = 0, ACOL_AXIS = 1, ACOL_SEV = 2, ACOL_TYPE = 3, ACOL_MSG = 4, ACOL_STATE = 5;
 
         // 报警阈值 / 防误报参数
-        const int FE_CONSEC_N = 50;     // 跟随误差去抖周期数 (≈50ms@1ms)
-        const int GRACE_CYCLES = 200;   // 启动凸轮/改曲线·行程/刚使能后宽限 (≈200ms@1ms)
-        const int PDO_LOSS_FAULT = 5;   // 连续丢帧故障阈值
-        const int DC_DIFF_FAULT_NS = 500000; // DC 偏差故障阈值(半周期)
-        const uint WKC_MISS_WARN = 1;   // 占位(WKC 短缺即 Warning, 持续靠 GetGroupDiag 升级)
+        const int PDO_LOSS_FAULT = 5;   // 连续丢帧故障阈值 (拍)
         int _wkcMissConsec = 0;         // WKC 连续失配计数 (仅 50ms 线程)
+
+        // ms → 总线拍数 (至少 1 拍): 时间判据跟着实际周期走, 换 2ms 周期不会把 200ms 宽限缩成 100 个真实毫秒的一半。
+        static int MsToCycles(int ms, int cycleNs)
+            => cycleNs <= 0 ? ms : Math.Max(1, (int)Math.Round(ms * 1e6 / cycleNs));
 
         public MainForm()
         {
@@ -317,8 +342,10 @@ namespace STF_EC_ECam
             btnCamStop.Click += (s, e) => { _camRunning = false; Log("凸轮停止 (各轴保持当前位置)"); };
             btnResetPhase.Click += (s, e) =>
             {
-                _camStartLatch = true;   // 归零相位同时重新快照 Base, 避免跳变
+                // 顺序要紧: 先置相位归零标志再置锁存。反过来的话 PDO 线程可能在两句之间消费掉锁存,
+                // 相位没归零而标志留到下一次启动才生效 (下一次启动会莫名把相位清零)。
                 Interlocked.Exchange(ref _masterPhaseResetFlag, 1);
+                _camStartLatch = true;   // 归零相位同时重新快照 Base, 避免跳变
                 Log("主轴相位归零");
             };
 
@@ -385,6 +412,12 @@ namespace STF_EC_ECam
                 default: return "?";
             }
         }
+
+        // 位置显示: CPR 已由 SDO 证实 → 角度 + 原始计数; CPR 未知 → 只显示原始计数并标注, 不猜每圈计数。
+        static string FormatPosition(int counts, int cpr)
+            => cpr > 0
+                ? $"{counts * 360.0 / cpr:F2}° ({counts})"
+                : $"{counts} 计数 (CPR 未知)";
 
         // ==================== 凸轮曲线函数 ====================
         // u ∈ [0,1) 主轴相位; 返回 [-1,1] 归一化位移。
@@ -579,11 +612,15 @@ namespace STF_EC_ECam
         }
 
         // ==================== CiA 402 ====================
+        // 状态字 0x6041 用掩码 0x6F (运行态) / 0x4F (故障态) 解析, 不要拿原始整数当状态。
+        // SwitchOnDisabled 例外: 必须用 0x4F (要求 bit6=1 且 bit0..3=0; bit5 在该态是 don't-care —
+        //   部分驱动回 0x0060 (bit5 QuickStop 置位), 用 0x6F 会判成 Unknown → 不握手 / 安全停误判)。
+        // 使能握手由 PDO 控制字驱动 (0x06→0x07→0x0F); 故障态先 0x80 再重新握手。未使能时目标=实际, 防跳变。
 
         static string ParseDriveState(ushort sw)
         {
             if ((sw & 0x4F) == 0x00) return "NotReadyToSwitchOn";
-            if ((sw & 0x6F) == 0x40) return "SwitchOnDisabled";
+            if ((sw & 0x4F) == 0x40) return "SwitchOnDisabled";   // bit6=1 / bit0..3=0, bit5 不参与
             if ((sw & 0x6F) == 0x21) return "ReadyToSwitchOn";
             if ((sw & 0x6F) == 0x23) return "SwitchedOn";
             if ((sw & 0x6F) == 0x27) return "OperationEnabled";
@@ -594,7 +631,7 @@ namespace STF_EC_ECam
         }
 
         static bool IsOperationEnabled(ushort sw) => (sw & 0x6F) == 0x27;
-        static bool IsSwitchOnDisabled(ushort sw) => (sw & 0x6F) == 0x40;
+        static bool IsSwitchOnDisabled(ushort sw) => (sw & 0x4F) == 0x40;   // bit5 = don't-care, 见上
         static bool IsReadyToSwitchOn(ushort sw) => (sw & 0x6F) == 0x21;
         static bool IsSwitchedOn(ushort sw) => (sw & 0x6F) == 0x23;
         static bool IsFault(ushort sw) => (sw & 0x4F) == 0x08;
@@ -604,14 +641,142 @@ namespace STF_EC_ECam
 
         // ==================== 连接 ====================
 
+        // DENI 易错点: 必须是 GUI 扫描真实从站后导出的 config.deni, 不可手工编辑。
+        // 换现场拓扑重新导出覆盖即可, 轴数会自动适配; 缺文件或 VID/PID/PDO 不符会进不了 OP。
         string GetDeniPath()
         {
             string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
             return Path.Combine(exeDir, "EtherCATRestore", "config.deni");
         }
 
+        // ==================== CoE SDO 助手 (所有写必查 SdoWriteResult) ====================
+        // 3 参 SDOWrite 把 abort/wkc 丢掉, 写失败会被"看起来配好了"掩盖 (PDO 重映/同步参数尤其致命)。
+        bool TrySdoWrite(DarraEtherCAT.Slave slave, ushort index, byte sub, byte[] data, string what)
+        {
+            try
+            {
+                slave.CoE.SDOWrite(index, sub, data, out SdoWriteResult r, false);
+                if (r.Ok) return true;
+                Log($"{what} 失败: SDO 0x{index:X4}:{sub:X2} abort=0x{r.AbortCode:X8} wkc={r.Wkc}/{r.ExpectedWkc}");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                Log($"{what} 异常: SDO 0x{index:X4}:{sub:X2} {ex.GetType().Name}: {ex.Message}");
+                return false;
+            }
+        }
+
+        // CPR 证据 (SDO 实读, 单一实现):
+        //   1) 电机侧每转计数 — 厂商 0x2604:00 Steps per Rev 按既定优先级覆盖 CiA402 0x608F:01/:02;
+        //   2) 齿轮比 0x6091:01/:02 (电机转数 / 输出轴转数) 必读;
+        //   3) counts/输出轴转 = (电机侧每转计数 / 1) × (0x6091:01 / 0x6091:02)。
+        // 任一必需子项读失败 / 分母为 0 / 值不合理 = CPR 未知 (-1): 位置列只显示原始计数, 不做角度换算,
+        // 不用默认值猜测、不静默用 1 兜底。
+        bool TryReadCpr(DarraEtherCAT.Slave slave, int axisNo, out int cpr)
+        {
+            cpr = -1;
+            if (slave.CoE == null)
+            {
+                Log($"轴{axisNo + 1} CPR 未知: 无 CoE 邮箱 — 位置显示原始计数");
+                return false;
+            }
+
+            // 1) 电机侧每转计数 (既定优先级): 厂商 0x2604:00 → 否则 CiA402 0x608F:01/:02
+            uint encIncrements, encRevolutions;
+            if (TryReadCprObject(slave, 0x2604, 0x00, axisNo, out uint vendorSteps))
+            {
+                encIncrements = vendorSteps;
+                encRevolutions = 1;
+                Log($"轴{axisNo + 1} CPR 证据: 0x2604:00 = {vendorSteps} (厂商 Steps per Rev, 覆盖电机侧每转计数)");
+            }
+            else if (TryReadCprObject(slave, 0x608F, 0x01, axisNo, out encIncrements) &&
+                     TryReadCprObject(slave, 0x608F, 0x02, axisNo, out encRevolutions))
+            {
+                Log($"轴{axisNo + 1} CPR 证据: 0x608F={encIncrements}/{encRevolutions} (编码器增量 / 电机转数)");
+            }
+            else
+            {
+                Log($"轴{axisNo + 1} CPR 未知 (0x2604:00 读不到, 0x608F:01/:02 亦不可证) — 位置列显示原始计数");
+                return false;
+            }
+
+            // 2) 齿轮比 0x6091:01/:02 必读 — 读失败 / 分母 0 = 未知, 不静默按 1:1
+            if (!TryReadCprObject(slave, 0x6091, 0x01, axisNo, out uint gearNumerator) ||
+                !TryReadCprObject(slave, 0x6091, 0x02, axisNo, out uint gearDenominator) ||
+                !TryComputeCpr(encIncrements, encRevolutions, gearNumerator, gearDenominator, out double countsPerOutputRev))
+            {
+                Log($"轴{axisNo + 1} CPR 未知: 0x6091:01/:02 读不到, 或 0x608F:02 / 0x6091:02 为 0, 或换算结果不合理 — 位置列显示原始计数");
+                return false;
+            }
+
+            cpr = (int)Math.Round(countsPerOutputRev);
+            Log($"轴{axisNo + 1} CPR 证据: 电机侧={encIncrements}/{encRevolutions}, 0x6091={gearNumerator}/{gearDenominator} → {cpr} 计数/圈");
+            return true;
+        }
+
+        // 读单个 CPR 子项 (UNSIGNED32; 设备可能回 1/2/4 字节)。读失败 / abort / wkc<=0 / 值非法 = false + 日志。
+        bool TryReadCprObject(DarraEtherCAT.Slave slave, ushort index, byte sub, int axisNo, out uint value)
+        {
+            value = 0;
+            try
+            {
+                slave.CoE.SDORead(index, sub, out SdoReadResult r, false);
+                if (!r.Ok || r.AbortCode != 0 || r.Wkc <= 0 || r.Data == null)
+                {
+                    Log($"轴{axisNo + 1} CPR 证据 0x{index:X4}:{sub:X2} 读失败 (abort=0x{r.AbortCode:X8} wkc={r.Wkc}/{r.ExpectedWkc})");
+                    return false;
+                }
+                if (r.Data.Length == 1) value = r.Data[0];
+                else if (r.Data.Length == 2) value = BitConverter.ToUInt16(r.Data, 0);
+                else if (r.Data.Length == 4) value = BitConverter.ToUInt32(r.Data, 0);
+                else
+                {
+                    Log($"轴{axisNo + 1} CPR 证据 0x{index:X4}:{sub:X2} 长度非法 ({r.Data.Length} 字节)");
+                    return false;
+                }
+                if (value == 0 || value > 1000000000)
+                {
+                    Log($"轴{axisNo + 1} CPR 证据 0x{index:X4}:{sub:X2} 值非法 ({value})");
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log($"轴{axisNo + 1} CPR 证据 0x{index:X4}:{sub:X2} 异常 {ex.GetType().Name}: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// CiA402 counts/输出轴转 单一实现 (四个样例逐字一致):
+        ///   counts/输出轴转 = (0x608F:01 / 0x608F:02) × (0x6091:01 / 0x6091:02)
+        /// 0x608F:01 = 编码器增量, 0x608F:02 = 电机转数 (Position encoder resolution);
+        /// 0x6091:01 = 电机转数 (Gear ratio 分子), 0x6091:02 = 输出轴转数 (Gear ratio 分母)。
+        /// 分母为 0 / 结果不合理 = false (CPR 未知), 绝不静默用 1 兜底;
+        /// 公式里的 Math.Max 只是除法字面防御, 分母 0 已在入口拒绝, 走不到。
+        /// </summary>
+        static bool TryComputeCpr(uint encIncrements, uint encRevolutions, uint gearNumerator, uint gearDenominator,
+                                  out double countsPerOutputRev)
+        {
+            countsPerOutputRev = 0;
+            if (encIncrements == 0 || encRevolutions == 0 || gearNumerator == 0 || gearDenominator == 0)
+                return false;
+
+            double perOutRev = ((double)encIncrements / Math.Max(encRevolutions, 1u)) * ((double)gearNumerator / Math.Max(gearDenominator, 1u));
+            if (double.IsNaN(perOutRev) || double.IsInfinity(perOutRev) || perOutRev < 1 || perOutRev > 100000000)
+                return false;
+
+            countsPerOutputRev = perOutRev;
+            return true;
+        }
+
         async void btnConnect_Click(object sender, EventArgs e)
         {
+            // 幂等: 已连接时再点不重建主站 (按钮虽已禁用, 仍防键盘/程序化重复进入 → 两套主站互相踩 native 状态)
+            if (master != null) { Log("已连接, 忽略重复的连接请求"); return; }
+
             string deniPath = GetDeniPath();
 
             if (!File.Exists(deniPath))
@@ -632,6 +797,8 @@ namespace STF_EC_ECam
             DarraEtherCAT newMaster = null;
             string errorMsg = null;
             int slaveCount = 0;
+            int[] cprs = null;
+            int loopNs = 0;   // master.LoopCycle (ns): 相位推进 / DC Sync0 / ms 判据的唯一时间基准
 
             bool success = await Task.Run(() =>
             {
@@ -657,38 +824,70 @@ namespace STF_EC_ECam
                     if (!newMaster.SetState(EcState.PreOp)) { errorMsg = "PreOp 失败"; return false; }
                     if (ct.IsCancellationRequested) { errorMsg = "已取消"; return false; }
 
-                    // 逐轴配置: PDO 重映 + DC (CSP Sync0 1ms)
+                    // 总线周期 = 主站实配值 (master.LoopCycle, 单位 ns)。电子凸轮的相位推进必须以它为分母,
+                    // 不能在代码里假设 1ms; 读到 0 才按 1ms 兜底并在连接日志里明说。
+                    try { loopNs = (int)Math.Min((uint)int.MaxValue, newMaster.LoopCycle); }
+                    catch (Exception lex) { System.Diagnostics.Debug.WriteLine($"[Connect] LoopCycle 读取异常: {lex.GetType().Name}: {lex.Message}"); }
+                    if (loopNs <= 0)
+                    {
+                        loopNs = CONTROL_PERIOD_FALLBACK_NS;
+                        Log("警告: master.LoopCycle 读不到 (0 ns) — 相位推进与 DC Sync0 按 1ms 兜底, 请确认总线周期");
+                    }
+
+                    cprs = new int[slaveCount];
+
+                    // 逐轴配置: PDO 重映 + DC (CSP Sync0 = 总线周期)
                     for (int i = 0; i < slaveCount; i++)
                     {
                         var slave = newMaster.Slaves[i];
 
-                        // ① 经 CoE 把 PDO 分配重映成 config.deni 的完整 4+4 (输出29/输入35)。
-                        //    驱动默认 RxPDO 只有 11 字节, 不重映就和结构体(29)对不上, 任何模式都映射失败。
-                        //    这是一次性初始化 (PreOp 态写, SM2 此时未激活), 不进控制循环。
+                        // ① PDO 易错点: 经 CoE 把 0x1C12/0x1C13 重映成 DENI 的完整 4+4 (输出 29 / 输入 35)。
+                        //    不少 CiA 402 驱动出厂默认 RxPDO 短于 ESI 完整映射, 不重映就和 Pack=1 结构体对不上。
+                        //    一次性初始化 (PreOp 写, SM2 此时未激活), 不进控制循环。
+                        //    每条写都查 SdoWriteResult: 静默丢弃返回值 = 映射没重上却以为配好了。
                         if (slave.CoE != null)
                         {
-                            try
-                            {
-                                slave.CoE.SDOWrite(0x1C12, 0, new byte[] { 0 });
-                                slave.CoE.SDOWrite(0x1C12, 1, BitConverter.GetBytes((ushort)0x1600));
-                                slave.CoE.SDOWrite(0x1C12, 2, BitConverter.GetBytes((ushort)0x1601));
-                                slave.CoE.SDOWrite(0x1C12, 3, BitConverter.GetBytes((ushort)0x1602));
-                                slave.CoE.SDOWrite(0x1C12, 4, BitConverter.GetBytes((ushort)0x1603));
-                                slave.CoE.SDOWrite(0x1C12, 0, new byte[] { 4 });
-                                slave.CoE.SDOWrite(0x1C13, 0, new byte[] { 0 });
-                                slave.CoE.SDOWrite(0x1C13, 1, BitConverter.GetBytes((ushort)0x1A00));
-                                slave.CoE.SDOWrite(0x1C13, 2, BitConverter.GetBytes((ushort)0x1A01));
-                                slave.CoE.SDOWrite(0x1C13, 3, BitConverter.GetBytes((ushort)0x1A02));
-                                slave.CoE.SDOWrite(0x1C13, 4, BitConverter.GetBytes((ushort)0x1A03));
-                                slave.CoE.SDOWrite(0x1C13, 0, new byte[] { 4 });
+                            int remapFails = 0;
+                            if (!TrySdoWrite(slave, 0x1C12, 0, new byte[] { 0 }, $"轴{i + 1} PDO 重映 0x1C12:00=0")) remapFails++;
+                            if (!TrySdoWrite(slave, 0x1C12, 1, BitConverter.GetBytes((ushort)0x1600), $"轴{i + 1} PDO 重映 0x1C12:01=0x1600")) remapFails++;
+                            if (!TrySdoWrite(slave, 0x1C12, 2, BitConverter.GetBytes((ushort)0x1601), $"轴{i + 1} PDO 重映 0x1C12:02=0x1601")) remapFails++;
+                            if (!TrySdoWrite(slave, 0x1C12, 3, BitConverter.GetBytes((ushort)0x1602), $"轴{i + 1} PDO 重映 0x1C12:03=0x1602")) remapFails++;
+                            if (!TrySdoWrite(slave, 0x1C12, 4, BitConverter.GetBytes((ushort)0x1603), $"轴{i + 1} PDO 重映 0x1C12:04=0x1603")) remapFails++;
+                            if (!TrySdoWrite(slave, 0x1C12, 0, new byte[] { 4 }, $"轴{i + 1} PDO 重映 0x1C12:00=4")) remapFails++;
+                            if (!TrySdoWrite(slave, 0x1C13, 0, new byte[] { 0 }, $"轴{i + 1} PDO 重映 0x1C13:00=0")) remapFails++;
+                            if (!TrySdoWrite(slave, 0x1C13, 1, BitConverter.GetBytes((ushort)0x1A00), $"轴{i + 1} PDO 重映 0x1C13:01=0x1A00")) remapFails++;
+                            if (!TrySdoWrite(slave, 0x1C13, 2, BitConverter.GetBytes((ushort)0x1A01), $"轴{i + 1} PDO 重映 0x1C13:02=0x1A01")) remapFails++;
+                            if (!TrySdoWrite(slave, 0x1C13, 3, BitConverter.GetBytes((ushort)0x1A02), $"轴{i + 1} PDO 重映 0x1C13:03=0x1A02")) remapFails++;
+                            if (!TrySdoWrite(slave, 0x1C13, 4, BitConverter.GetBytes((ushort)0x1A03), $"轴{i + 1} PDO 重映 0x1C13:04=0x1A03")) remapFails++;
+                            if (!TrySdoWrite(slave, 0x1C13, 0, new byte[] { 4 }, $"轴{i + 1} PDO 重映 0x1C13:00=4")) remapFails++;
+                            if (remapFails == 0)
                                 Log($"轴{i + 1} PDO 重映 0x1C12/0x1C13 = 4+4 (29/35) 完成");
-                            }
-                            catch (Exception ex) { Log($"轴{i + 1} PDO 重映失败(将保持驱动默认): {ex.Message}"); }
+                            else
+                                Log($"轴{i + 1} PDO 重映有 {remapFails} 条 SDO 写失败 — 驱动可能保持默认映射; 下方 PDO 尺寸自检会硬性核对, 不符即中止连接");
                         }
 
-                        // CSP: 启用 DC Sync0 = 1ms, 放宽同步误差容限
-                        if (slave.HasDC) slave.ConfigureDC(1000000);
-                        slave.CoE?.SDOWrite(0x10F1, 2, BitConverter.GetBytes((ushort)65535));
+                        // ② CSP: 启用 DC Sync0 = 总线周期 (LoopCycle), 放宽同步误差容限。
+                        //    凸轮多轴同拍完全依赖 DC: ConfigureDC 失败 = 各轴时基不同, 必须中止连接而不是继续跑。
+                        if (slave.HasDC)
+                        {
+                            if (!slave.ConfigureDC((uint)loopNs))   // 参数单位 ns
+                            {
+                                errorMsg = $"轴{i + 1} ConfigureDC({loopNs}ns) 返回失败 — 电子凸轮依赖 DC Sync0 同拍, 拒绝连接";
+                                return false;
+                            }
+                            Log($"轴{i + 1} DC Sync0 = {loopNs}ns 已下发 (= 总线周期; 武装在 SafeOp/OP 前完成)");
+                        }
+                        else
+                        {
+                            Log($"轴{i + 1} 警告: 从站无 DC 能力, 未配置 Sync0 — 凸轮多轴同拍精度无法保证");
+                        }
+                        if (slave.CoE != null &&
+                            !TrySdoWrite(slave, 0x10F1, 2, BitConverter.GetBytes((ushort)65535), $"轴{i + 1} 0x10F1:02 同步误差容限"))
+                            Log($"轴{i + 1} 0x10F1:02 写失败 — 该对象属容限调优, 只记日志不中止连接");
+
+                        // ③ CPR 证据 (SDO 实读; 读不到 = 未知, 位置列显示原始计数)
+                        TryReadCpr(slave, i, out int cpr);
+                        cprs[i] = cpr;
                     }
 
                     if (!newMaster.SetState(EcState.SafeOp)) { errorMsg = "SafeOp 失败"; return false; }
@@ -758,16 +957,30 @@ namespace STF_EC_ECam
 
             master = newMaster;
 
+            // 时间基准落地: 相位推进 / DC / grace·去抖·受控停全部按实配总线周期换算 (不写死 1ms)
+            _loopCycleNs = loopNs;
+            _graceCycles = MsToCycles(GRACE_MS, _loopCycleNs);
+            _feConsecN = MsToCycles(FE_CONSEC_MS, _loopCycleNs);
+            _controlledStopTimeoutCycles = MsToCycles(CONTROLLED_STOP_TIMEOUT_MS, _loopCycleNs);
+            Log($"总线周期 {_loopCycleNs} ns — grace {_graceCycles} 拍 / 跟随误差去抖 {_feConsecN} 拍 / 受控停上限 {_controlledStopTimeoutCycles} 拍");
+
             // 建轴对象
             var list = new List<AxisController>();
             for (int i = 0; i < slaveCount; i++)
             {
                 int physAddr;
-                try { physAddr = master.Slaves[i].ConfigAddr; } catch { physAddr = 0x1001 + i; }
+                try { physAddr = master.Slaves[i].ConfigAddr; }
+                catch (Exception ex)
+                {
+                    physAddr = 0x1001 + i;   // 仅用于界面显示; 读不到就按顺序号标注, 并在日志里说清是猜的
+                    Log($"轴{i + 1} ConfigAddr 读取失败 ({ex.GetType().Name}: {ex.Message}) — 界面按 0x{physAddr:X4} 显示, 站号以扫描为准");
+                }
                 var a = new AxisController(i, physAddr);
-                int actual = master.Slaves[i].PDO.InputsMapping<STF_Input>().PositionActualValue;
-                a.CurrentTarget = actual;
-                a.Base = actual;
+                a.CprCounts = cprs[i];
+                // 单轴读初始位置失败 (恰好掉站 → 输入映像陈旧) 不得中断连接
+                try { a.CurrentTarget = master.Slaves[i].PDO.InputsMapping<STF_Input>().PositionActualValue; }
+                catch (Exception ex) { Log($"轴{i + 1} 初始位置读取失败 ({ex.GetType().Name}: {ex.Message}) — 按 0 起算, 请检查是否已掉站"); }
+                a.Base = a.CurrentTarget;
                 list.Add(a);
             }
             axes = list.ToArray();
@@ -785,7 +998,7 @@ namespace STF_EC_ECam
             DarraEtherCAT.Logs.Updated += OnLogUpdated;
 
             isRunning = true;
-            _pdoThread = new Thread(PdoControlLoop) { IsBackground = true }; _pdoThread.Start();
+            master.Events.ProcessDataCyclicSync += OnPdoCycle;   // 实时控制挂 PDO 周期回调, 随总线周期触发 (不再用 Thread.Sleep 自旋线程)
             _statusThread = new Thread(StatusUpdateLoop) { IsBackground = true }; _statusThread.Start();
 
             grpMaster.Enabled = true;   // 连接后才允许启动凸轮 (防未连接即置 _camRunning 残留)
@@ -826,8 +1039,9 @@ namespace STF_EC_ECam
                 }
             };
             // Emergency: 错误寄存器 bit4(通讯错误)/bit5(厂商) = 故障, 否则警告
-            master.Events.EmergencyEvent += (mi, si, code, reg, b1, w1, w2) =>
+            master.Events.EmergencyEventDetailed += (s, e) =>
             {
+                ushort si = e.SlaveIndex; ushort code = e.ErrorCode; ushort reg = e.ErrorReg;
                 Log($"[紧急] 轴{si} 错误码: 0x{code:X4} reg=0x{reg:X2}");
                 int ax = si - 1; if (ax < 0 || ax >= axes.Length) return;
                 var sev = (reg & 0x30) != 0 ? AlarmSeverity.Fault : AlarmSeverity.Warning;
@@ -872,15 +1086,18 @@ namespace STF_EC_ECam
             };
         }
 
-        // 组停: 凸轮同步运动一旦某轴 Fault, 继续动其它轴会撕裂机构 → 停凸轮 + 全组去使能 + 闭锁。
+        // 组停: 凸轮同步运动一旦某轴 Fault, 继续动其它轴会撕裂机构 → 停凸轮 + 全组受控停 + 闭锁。
+        // 受控停由 PDO 线程执行: 0x0002 Quick Stop (按驱动 0x6085 斜坡) → 状态字确认 QuickStopActive
+        // → 0x0000 Disable Voltage 回 SwitchOnDisabled。凸轮是耦合运动, 不能直接 0x0000 自由滑行;
+        // QuickStopActive 下也不能发 0x0006 (DS402 该态只接受 0x0F/0x0000, 会卡住不去使能)。
         // 可从 事件回调线程 / UI 线程 调用 (只写 volatile 标志, 不碰 UI)。
         void GroupStop(int triggerAxis, string reason)
         {
             _camRunning = false;
             var arr = axes;
-            foreach (var a in arr) a.ServoEnabled = false;   // StepCam 中 !ServoEnabled → 钳到实际位置 + cw=0x06 安全停
+            foreach (var a in arr) { a.ServoEnabled = false; a.ControlledStopRequest = true; }
             _groupStopLatched = true;
-            Log($"⛔ 组停: {reason} (已停凸轮并全组去使能, 闭锁中 — 排除后 [报警复位] 解锁)");
+            Log($"⛔ 组停: {reason} (已停凸轮并全组受控停, 闭锁中 — 排除后 [报警复位] 解锁)");
         }
 
         // 报警复位: 全轴无故障才清 latch + 物理清已恢复历史
@@ -918,50 +1135,76 @@ namespace STF_EC_ECam
             }
         }
 
-        // ==================== PDO 控制线程 (电子凸轮) ====================
+        // ==================== PDO 周期回调 (电子凸轮) ====================
+        // SDK 的 PDO 线程每个总线周期回调一次 (周期 = master.LoopCycle), 替代原自旋线程。回调在 SDK 实时线程执行, 必须快返回 + 全程 try/catch (异常绝不能逃逸到 RT 线程)。
 
-        void PdoControlLoop()
+        void OnPdoCycle(ushort mi)
         {
+            var m = master;
+            if (m == null || !isRunning) return;
             try
             {
-                var m = master;
-                if (m == null) return;
+                var arr = axes;
+                _pdoCycle++;
 
-                while (isRunning && master != null)
+                // ① 凸轮启动锁存: 快照各挂载轴当前实际位置作为 Base, 避免跟随时跳变
+                if (_camStartLatch)
                 {
-                    var arr = axes;
-                    _pdoCycle++;
-
-                    // ① 凸轮启动锁存: 快照各挂载轴当前实际位置作为 Base, 避免跟随时跳变
-                    if (_camStartLatch)
-                    {
-                        for (int i = 0; i < arr.Length; i++)
-                        {
-                            var a = arr[i];
-                            int actual = m.Slaves[a.SlaveIndex].PDO.InputsMapping<STF_Input>().PositionActualValue;
-                            a.Base = actual;
-                        }
-                        if (Interlocked.Exchange(ref _masterPhaseResetFlag, 0) == 1)
-                            _masterPhase = 0.0;
-                        _camStartLatch = false;
-                    }
-
-                    // ② 主轴相位推进 (每拍约 1ms): Δphase = rpm/60/1000
-                    if (_camRunning)
-                    {
-                        _masterPhase = Frac(_masterPhase + _masterRpm / 60.0 / 1000.0);
-                    }
-
-                    int curve = _curveType;
-                    int amp = _amplitude;
-                    double phase = _masterPhase;
-
-                    // ③ 逐轴 CSP 跟随
                     for (int i = 0; i < arr.Length; i++)
                     {
                         var a = arr[i];
-                        ref readonly var input = ref m.Slaves[a.SlaveIndex].PDO.InputsMapping<STF_Input>();
-                        ref var output = ref m.Slaves[a.SlaveIndex].PDO.OutputsMapping<STF_Output>();
+                        try
+                        {
+                            var slave = m.Slaves[a.SlaveIndex];
+                            if (slave.IsLost) continue;   // 掉站: 不拿陈旧输入当 Base, 该轴保持原 Base
+                            a.Base = slave.PDO.InputsMapping<STF_Input>().PositionActualValue;
+                        }
+                        catch (Exception ex)
+                        {
+                            System.Diagnostics.Debug.WriteLine($"[PDO] 轴{a.SlaveIndex + 1} 启动 Base 快照失败: {ex.GetType().Name}: {ex.Message}");
+                        }
+                    }
+                    if (Interlocked.Exchange(ref _masterPhaseResetFlag, 0) == 1)
+                        _masterPhase = 0.0;
+                    _camStartLatch = false;
+                }
+
+                // ② 主轴相位推进: 每拍 Δphase = (rpm/60) × 本拍时长, 本拍时长 = master.LoopCycle (ns)。
+                //    分母不再是写死的 1000: 换 0.5ms / 2ms 总线周期, 相位速度自动跟着变, 不出现"以为 60RPM 实际 30/120RPM"。
+                if (_camRunning)
+                {
+                    _masterPhase = Frac(_masterPhase + _masterRpm / 60.0 * (_loopCycleNs / 1e9));
+                }
+
+                int curve = _curveType;
+                int amp = _amplitude;
+                double phase = _masterPhase;
+
+                // ③ 逐轴 CSP 跟随 — 单轴掉线/映像异常只跳过该轴:
+                //    组停与停机命令仍要送达其余健康轴, 绝不能让一个轴把整拍中断。
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    var a = arr[i];
+                    try
+                    {
+                        var slave = m.Slaves[a.SlaveIndex];
+
+                        // 掉线预判: 掉站期间 I 区保留掉站前最后一帧, InputsMapping 会抛 PdoInputStaleException。
+                        // 强制去使能, 恢复后不自动重使能 (需人工 [故障复位]+[使能])。
+                        if (slave.IsLost)
+                        {
+                            a.ServoEnabled = false;
+                            a.AlarmFollowError = false;
+                            a.AlarmDropEnable = false;
+                            a.FollowErrConsec = 0;
+                            a.SyncStartCycle = 0;
+                            a.SyncEligible = false;
+                            a.WasEligible = false;
+                            continue;
+                        }
+
+                        ref readonly var input = ref slave.PDO.InputsMapping<STF_Input>();
+                        ref var output = ref slave.PDO.OutputsMapping<STF_Output>();
                         StepCam(a, in input, ref output, curve, amp, phase);
 
                         ushort sw = input.StatusWord;
@@ -978,7 +1221,7 @@ namespace STF_EC_ECam
                         bool eligibleNow = a.ServoEnabled && IsOperationEnabled(sw) && a.Engaged && _camRunning && !a.FaultReset;
                         if (!eligibleNow) { a.SyncStartCycle = 0; a.FollowErrConsec = 0; }
                         else if (a.SyncStartCycle == 0 || a.GraceResetPending) { a.SyncStartCycle = _pdoCycle; a.GraceResetPending = false; a.FollowErrConsec = 0; }
-                        bool pastGrace = eligibleNow && a.SyncStartCycle != 0 && (_pdoCycle - a.SyncStartCycle) >= GRACE_CYCLES;
+                        bool pastGrace = eligibleNow && a.SyncStartCycle != 0 && (_pdoCycle - a.SyncStartCycle) >= _graceCycles;
                         a.SyncEligible = pastGrace;
                         if (pastGrace) a.WasEligible = true;
                         // 掉OP 边沿独立追踪: 只要"使能且到过 OP"即记, 不要求挂载/凸轮运行, 这样待命(已使能未挂载)轴掉OP 也能判。
@@ -993,7 +1236,7 @@ namespace STF_EC_ECam
                         // A 跟随误差 (过 grace 才判, 连续超限去抖)
                         if (pastGrace)
                         {
-                            if (Math.Abs(fe) > effLimit) { if (++a.FollowErrConsec >= FE_CONSEC_N) a.AlarmFollowError = true; }
+                            if (Math.Abs(fe) > effLimit) { if (++a.FollowErrConsec >= _feConsecN) a.AlarmFollowError = true; }
                             else { a.FollowErrConsec = 0; a.AlarmFollowError = false; }
                         }
                         else a.AlarmFollowError = false;
@@ -1007,25 +1250,37 @@ namespace STF_EC_ECam
                         // 去使能 / 故障复位 → 复位本轴同步监控 (防 latch 残留 + 防故障复位误报掉OP)
                         if (!a.ServoEnabled || a.FaultReset) { a.WasEligible = false; a.WasOpEnabled = false; a.AlarmFollowError = false; a.AlarmDropEnable = false; a.FollowErrConsec = 0; }
                     }
-                    Thread.Sleep(1);
+                    catch (Exception ex)
+                    {
+                        // 单轴异常只影响该轴本拍 (掉站/映像不可用), 其余轴照常下发
+                        System.Diagnostics.Debug.WriteLine($"[PDO] 轴{a.SlaveIndex + 1} 本拍读写异常: {ex.GetType().Name}: {ex.Message}");
+                    }
                 }
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"[PDO] 控制线程异常退出: {ex.Message}\n{ex.StackTrace}");
+                System.Diagnostics.Debug.WriteLine($"[PDO] 周期回调异常: {ex.Message}\n{ex.StackTrace}");
             }
         }
 
-        // 单轴 CSP 凸轮跟随: 使能握手 (0x06->0x07->0x0F), OperationEnabled 时按凸轮算目标位置
+        // 单轴 CSP 凸轮跟随: 使能握手 (0x06->0x07->0x0F), OperationEnabled 时按凸轮算目标位置。
+        // 组停请求走受控停状态机 (0x0002 斜坡 → QuickStopActive → 0x0000 Disable Voltage);
+        // 操作员手动去使能仍是立即 0x0000 Disable Voltage (急停语义)。
         void StepCam(AxisController a, in STF_Input input, ref STF_Output output, int curve, int amp, double phase)
         {
             output.ModesOfOperation = 8;
             ushort sw = input.StatusWord;
             ushort cw = 0;
 
-            if (a.FaultReset) { cw = 0x80; a.FaultReset = false; }
-            else if (IsFault(sw)) { /* 等待故障复位 */ }
-            else if (!a.ServoEnabled) { a.CurrentTarget = input.PositionActualValue; output.TargetPosition = a.CurrentTarget; }
+            if (a.FaultReset) { cw = 0x80; a.FaultReset = false; a.ControlledStopPhase = 0; }
+            else if (IsFault(sw)) { /* 等待故障复位 */ a.ControlledStopPhase = 0; }
+            else if (a.ControlledStopRequest || a.ControlledStopPhase != 0)
+            {
+                cw = StepCamControlledStop(a, sw);
+                a.CurrentTarget = input.PositionActualValue;
+                output.TargetPosition = a.CurrentTarget;
+            }
+            else if (!a.ServoEnabled) { a.CurrentTarget = input.PositionActualValue; output.TargetPosition = a.CurrentTarget; }   // cw=0x0000 立即断力矩 (手动急停)
             else if ((sw & 0x4F) == 0x00) { /* NotReadyToSwitchOn: 等待 */ }
             else if (IsSwitchOnDisabled(sw)) { cw = 0x06; a.CurrentTarget = input.PositionActualValue; output.TargetPosition = a.CurrentTarget; }
             else if (IsReadyToSwitchOn(sw)) { cw = 0x07; a.CurrentTarget = input.PositionActualValue; output.TargetPosition = a.CurrentTarget; }
@@ -1052,6 +1307,37 @@ namespace STF_EC_ECam
             a.SnapTargetPosition = a.CurrentTarget;
         }
 
+        // 受控停状态机 (仅 PDO 线程): 0x0002 Quick Stop 按驱动 0x6085 减速度斜坡 → 状态字确认 QuickStopActive
+        // → 0x0000 Disable Voltage 回 SwitchOnDisabled。QuickStopActive 下 0x0006 不是合法迁移 (驱动会停在该态),
+        // 收尾必须走 0x0000。等待有界 (CONTROLLED_STOP_TIMEOUT_MS, 按总线周期换算成拍): 故障/本就未使能直接收尾, 不卡死在中间态。
+        ushort StepCamControlledStop(AxisController a, ushort sw)
+        {
+            if (a.ControlledStopPhase == 0)
+            {
+                a.ControlledStopRequest = false;
+                if (IsOperationEnabled(sw))
+                {
+                    a.ControlledStopPhase = 1;
+                    a.ControlledStopCyclesLeft = _controlledStopTimeoutCycles;
+                }
+                else a.ControlledStopPhase = 2;   // 未使能/握手中/故障: 无需斜坡, 直接收尾
+            }
+            if (a.ControlledStopPhase == 1)
+            {
+                if ((sw & 0x6F) == 0x07) a.ControlledStopPhase = 2;                  // QuickStopActive: 斜坡已停
+                else if (IsFault(sw) || (sw & 0x4F) == 0x00) a.ControlledStopPhase = 2;
+                else if (--a.ControlledStopCyclesLeft <= 0)
+                {
+                    a.ControlledStopPhase = 2;
+                    a.ControlledStopTimeoutPending = true;   // 回调内不拼字符串, 交 50ms 线程落日志
+                }
+                else return 0x0002;
+            }
+            a.ServoEnabled = false;
+            a.ControlledStopPhase = 0;
+            return 0x0000;
+        }
+
         // ==================== UI 刷新 ====================
 
         void StatusUpdateLoop()
@@ -1066,6 +1352,7 @@ namespace STF_EC_ECam
                     // —— 报警决策 (后台线程; alarmMgr 内部加锁线程安全; 不碰 UI) ——
                     alarmMgr.DrainPending();                 // 落地事件回调队列
                     DetectAlarms(arr, m);                    // PDO 闩 + SDK 属性轮询 + WKC/链路
+                    ServiceControlledStopTimeouts(arr);      // 受控停超时日志 (PDO 只置闩, 字符串格式化在本线程)
 
                     double phaseDeg = Frac(_masterPhase) * 360.0;
                     bool camRunning = _camRunning;
@@ -1082,8 +1369,8 @@ namespace STF_EC_ECam
                             var row = gridAxes.Rows[i];
                             row.Cells[COL_STATE].Value = a.SnapDriveState;
                             row.Cells[COL_SW].Value = $"0x{sw:X4}";
-                            row.Cells[COL_ACTPOS].Value = $"{a.SnapActualPosition * 360.0 / PULSES_PER_REV:F2} ({a.SnapActualPosition})";
-                            row.Cells[COL_TGTPOS].Value = $"{a.SnapTargetPosition * 360.0 / PULSES_PER_REV:F2} ({a.SnapTargetPosition})";
+                            row.Cells[COL_ACTPOS].Value = FormatPosition(a.SnapActualPosition, a.CprCounts);
+                            row.Cells[COL_TGTPOS].Value = FormatPosition(a.SnapTargetPosition, a.CprCounts);
                             row.Cells[COL_ENABLED].Value = a.ServoEnabled ? "ON" : "off";
 
                             var stateCell = row.Cells[COL_STATE];
@@ -1140,10 +1427,15 @@ namespace STF_EC_ECam
                     else alarmMgr.Clear(i, AlarmType.链路断);
 
                     var dc = slave.Diagnostics.DC;             // SlaveDCDiagnostics
-                    if (!dc.IsInSync) alarmMgr.Raise(i, AlarmType.DC失步, AlarmSeverity.Warning, $"DC偏差 {dc.SyncTimeDifference}ns");
+                    // SyncTimeDifference 是 int? (无 DC / 读失败时为 null), 不能直接当数字拼成"0ns"
+                    if (!dc.IsInSync) alarmMgr.Raise(i, AlarmType.DC失步, AlarmSeverity.Warning, $"DC偏差 {(dc.SyncTimeDifference.HasValue ? dc.SyncTimeDifference.Value + "ns" : "未知")}");
                     else alarmMgr.Clear(i, AlarmType.DC失步);
                 }
-                catch { /* master 正在关闭等 — 下个周期再来 */ }
+                catch (Exception ex)
+                {
+                    // master 正在关闭 / 轴索引越界等: 不空吞, 下个 50ms 周期再来
+                    System.Diagnostics.Debug.WriteLine($"[DetectAlarms] 轴{i + 1} 轮询异常: {ex.GetType().Name}: {ex.Message}");
+                }
             }
 
             // —— 主站级: 链路 + WKC (单次, 不分轴) ——
@@ -1161,14 +1453,30 @@ namespace STF_EC_ECam
                 ushort act = DarraEtherCAT.GetGroupActualWKC(m.MasterNumber, 1);
                 if (exp > 0 && act < exp)
                 {
-                    // WKC 铁律: 有从站掉了 → 报警+由 slave.IsLost 逐轴定位, *不* 停 OP/改 exp/去使能正常轴
+                    // WKC 易错点: 实测 < 期望 = 有从站没响应。报警并由 slave.IsLost 逐轴定位;
+                    // 不要停 OP、不要改期望 WKC、不要去使能还在响应的轴。WKC=0 也不等于线缆断了。
                     _wkcMissConsec++;
                     var sev = _wkcMissConsec >= PDO_LOSS_FAULT ? AlarmSeverity.Fault : AlarmSeverity.Warning;
                     alarmMgr.Raise(-1, AlarmType.WKC短缺, sev, $"实测WKC {act} < 期望 {exp} (连续{_wkcMissConsec})");
                 }
                 else { _wkcMissConsec = 0; alarmMgr.Clear(-1, AlarmType.WKC短缺); }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                // 主站级轮询失败不能静默: 静默等于 WKC/链路告警永久停在上一状态
+                System.Diagnostics.Debug.WriteLine($"[DetectAlarms] 主站级轮询异常: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        // 受控停超时消费 (PDO 只置闩): 有界等待 QuickStopActive 超时后已按 0x0000 收尾, 如实记一条
+        void ServiceControlledStopTimeouts(AxisController[] arr)
+        {
+            for (int i = 0; i < arr.Length; i++)
+            {
+                if (!arr[i].ControlledStopTimeoutPending) continue;
+                arr[i].ControlledStopTimeoutPending = false;
+                Log($"轴{arr[i].SlaveIndex + 1} 受控停等待 QuickStopActive 超时 ({CONTROLLED_STOP_TIMEOUT_MS}ms) — 已收尾 0x0000 Disable Voltage");
+            }
         }
 
         // 升故障级报警 + (首次)触发组停闭锁
@@ -1243,13 +1551,13 @@ namespace STF_EC_ECam
 
         void btnDisconnect_Click(object sender, EventArgs e) { Disconnect(); }
 
-        // 先 Join 工作线程再 Close: 防止 DetectAlarms/PdoControlLoop 正访问 m.Slaves[...] 时 native 被释放 → UAF/AV。
+        // 先退订 PDO 周期回调 + Join UI 刷新线程再 Close: 防止回调/DetectAlarms 正访问 m.Slaves[...] 时 native 被释放 → UAF/AV。
+        // 退订在各断开/关闭路径里 isRunning=false 之后、Abort/Close 之前完成 (此时 master 仍非 null); 这里只 Join UI 线程。
         // StatusUpdateLoop 用 BeginInvoke(异步)刷 UI, 故 UI 线程 Join 它不会与其 Invoke 互等死锁。
         void JoinWorkers()
         {
-            var t1 = _pdoThread; var t2 = _statusThread;
-            _pdoThread = null; _statusThread = null;
-            try { t1?.Join(500); } catch { }
+            var t2 = _statusThread;
+            _statusThread = null;
             try { t2?.Join(500); } catch { }
         }
 
@@ -1260,6 +1568,7 @@ namespace STF_EC_ECam
             _camRunning = false;
             foreach (var a in axes) { a.ServoEnabled = false; a.Engaged = false; a.FaultReset = false; }
             isRunning = false;
+            try { master?.Events.ProcessDataCyclicSync -= OnPdoCycle; } catch { }   // 退订 PDO 周期回调, 防 master 释放后回调仍访问 native → UAF
 
             try { DarraEtherCAT.Logs.Updated -= OnLogUpdated; } catch (Exception ex) { Console.WriteLine($"[Disconnect] 取消日志订阅异常: {ex.Message}"); }
 
@@ -1341,6 +1650,7 @@ namespace STF_EC_ECam
 
             _camRunning = false;
             isRunning = false;
+            try { master?.Events.ProcessDataCyclicSync -= OnPdoCycle; } catch { }   // 退订 PDO 周期回调, 防 master 释放后回调仍访问 native → UAF
             JoinWorkers();
             try { DarraEtherCAT.Abort(); } catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[OnFormClosing] Abort 异常: {ex.Message}"); }
 

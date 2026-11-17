@@ -1,0 +1,4 @@
+把 GUI 扫描后导出的 config.deni 放到本目录（EtherCATRestore），
+或使用 --deni <路径> / tool_changer.json 的 "deni" 字段显式指定。
+
+本案例不生成 DENI，也不修改 DENI。拓扑、周期、从站身份都以 DENI 为准。

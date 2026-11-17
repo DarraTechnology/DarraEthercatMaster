@@ -10,9 +10,11 @@ config.deni 必须用 Darra 主站 GUI 扫描真实 STF-EC 从站后导出, 不�
    (厂商 Shanghai AMP&MOONS' Automation, VendorId 0x00000168, ProductCode 0x02)。
 2. 保持 STF-EC 默认 PDO 分配:
    RxPDO (0x1C12) = 0x1600 + 0x1601 + 0x1602 + 0x1603  (29 字节)
-   TxPDO (0x1C13) = 0x1A00 + 0x1A01 + 0x1A02 + 0x1A03  (19 字节)
+   TxPDO (0x1C13) = 0x1A00 + 0x1A01 + 0x1A02 + 0x1A03  (35 字节, 含 4 个 Touch Probe 位置值)
    该默认分配同时包含 CSP 与 PP 需要的全部对象, CSP/PP 共用同一份 config.deni。
 3. 导出 config.deni, 覆盖到本目录 (与 EtherCATRestore.csproj 同级)。
 
-放好后, 主程序 STF-EC_CSP_PP 与本恢复程序均会自动读取它。
+放好后, 本恢复程序 (dotnet run) 会直接读它; 主程序 STF-EC_CSP_PP 读的是
+bin\Debug\EtherCATRestore\config.deni —— 由编译时的通配符复制过去, 所以换过 DENI
+后要重新编译一次 (或手动把文件复制到该目录)。
 详见上级目录 README.md。

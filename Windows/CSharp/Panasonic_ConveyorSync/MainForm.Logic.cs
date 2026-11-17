@@ -2,13 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.Threading;
 using System.Windows.Forms;
 using DarraEtherCAT_Master;
 
 namespace Panasonic_ConveyorSync
 {
-    // MainForm 的实时逻辑 / 物料跟踪 / 抓取 / 报警决策 / 可视化部分 (与 MainForm.cs 同一 partial class)
+    // 实时逻辑 / 物料跟踪 / 抓取 / 报警决策 / 可视化 (与 MainForm.cs 同一 partial class)。
+    // 不改 CiA 402 使能握手: 控制字仍由连接侧 PDO 周期写 0x06→0x07→0x0F; 本文件只推进主轴与从轴目标。
+    // Touch Probe 易错点: 先写 0x60B8 武装, 再读 0x60B9 bit1 锁存与 0x60BA 位置; 未武装就等边沿永远捕获不到。
     public partial class MainForm
     {
         // ==================== 主轴源 / 同步 UI ====================
@@ -20,19 +23,32 @@ namespace Panasonic_ConveyorSync
             cboEncoderAxis.Enabled = _encoderMode;
             _encoderInitPending = true;          // 切源后重新快照编码器基准
             if (_syncRunning) _resyncRequested = true;
+            RefreshMasterCpr();                  // 主轴角度基准随源切换 (仍走实读 CPR, 不猜值)
             Log(_encoderMode ? $"主轴源 = 编码器 (轴{_encoderAxisIndex + 1})" : "主轴源 = 虚拟主轴");
+        }
+
+        // 虚拟主轴每周期步长 = 脉冲/秒 × 总线周期(秒)。
+        // 不能写死 ÷1000: 那是 1ms 周期专用, 换 2ms/500µs 会把主轴物理速度整体放大/缩小。
+        // 用整数运算 (脉冲/秒 × ns ÷ 1e9) 而非 double, 避免整千速度在浮点截断下少 1 个脉冲。
+        int MasterStepFromSpeed(decimal pulsesPerSec)
+        {
+            int loopNs = _loopCycleNs;
+            if (loopNs <= 0) return 0;     // 周期未知 (未连接) → 不按 1ms 臆造, 由调用方拒绝启动
+            return Math.Max(1, (int)((long)pulsesPerSec * loopNs / 1000000000L));
         }
 
         void btnSyncStart_Click(object sender, EventArgs e)
         {
             if (_groupStopLatched) { Log("报警闭锁中, 请先 [报警复位]"); return; }
-            _masterStep = Math.Max(1, (int)(numMasterSpeed.Value / 1000m));
+            if (_loopCycleNs <= 0) { Log("总线周期未知 (未连接) — 拒绝启动同步"); return; }
+            _masterStep = MasterStepFromSpeed(numMasterSpeed.Value);
+            if (!_encoderMode && _masterStep <= 0) { Log("主轴速度换算不出每周期步长 — 拒绝启动同步"); return; }
             foreach (var a in axes) a.GraceResetPending = true;   // 启动瞬间不判跟随误差 (正在追目标)
             _resyncRequested = true;
             _syncRunning = true;
             Log(_encoderMode
                 ? "启动同步: 从轴跟随编码器主轴"
-                : $"启动同步: 主轴速度 {numMasterSpeed.Value} 脉冲/秒 (每周期 {_masterStep} 脉冲)");
+                : $"启动同步: 主轴速度 {numMasterSpeed.Value} 脉冲/秒 (每周期 {_masterStep} 脉冲, 总线周期 {_loopCycleNs} ns)");
         }
 
         void btnSyncStop_Click(object sender, EventArgs e)
@@ -52,7 +68,7 @@ namespace Panasonic_ConveyorSync
                 : "已解除 Touch Probe 武装");
         }
 
-        // ==================== PDO 控制回调 (随总线周期 1ms 触发) ====================
+        // ==================== PDO 控制回调 (随总线周期触发) ====================
 
         void OnPdoCycle(ushort mi)
         {
@@ -63,13 +79,15 @@ namespace Panasonic_ConveyorSync
                 var arr = axes;
                 _pdoCycle++;
 
-                // 编码器主轴基准初始化
-                if (_encoderInitPending)
+                // 编码器主轴基准初始化 (离线从站不读: InputsMapping 对离线从站抛 PdoInputStaleException;
+                // 读不到就保留待办, 等主轴轴回到在线再锚定, 避免基准 0 造成位置瞬跳)
+                if (_encoderInitPending && _encoderMode && _encoderAxisIndex >= 0 && _encoderAxisIndex < arr.Length)
                 {
-                    _encoderInitPending = false;
-                    if (_encoderMode && _encoderAxisIndex >= 0 && _encoderAxisIndex < arr.Length)
+                    var encSlave = m.Slaves[arr[_encoderAxisIndex].SlaveIndex];
+                    if (!encSlave.IsLost)
                     {
-                        ref readonly var ein = ref m.Slaves[arr[_encoderAxisIndex].SlaveIndex].PDO.InputsMapping<PA_Input>();
+                        _encoderInitPending = false;
+                        ref readonly var ein = ref encSlave.PDO.InputsMapping<PA_Input>();
                         _encoderBase = ein.PositionActualValue;
                     }
                 }
@@ -81,11 +99,17 @@ namespace Panasonic_ConveyorSync
                     _masterPos = 0;
                     if (_encoderMode && _encoderAxisIndex >= 0 && _encoderAxisIndex < arr.Length)
                     {
-                        ref readonly var ein = ref m.Slaves[arr[_encoderAxisIndex].SlaveIndex].PDO.InputsMapping<PA_Input>();
-                        _encoderBase = ein.PositionActualValue;
+                        var encSlave = m.Slaves[arr[_encoderAxisIndex].SlaveIndex];
+                        if (!encSlave.IsLost)   // 离线从站读输入会抛 PdoInputStaleException; 基准待下次重锚
+                        {
+                            ref readonly var ein = ref encSlave.PDO.InputsMapping<PA_Input>();
+                            _encoderBase = ein.PositionActualValue;
+                        }
                     }
                     for (int i = 0; i < arr.Length; i++)
                     {
+                        // 离线轴不读输入 (会抛 PdoInputStaleException 打断整周期); 保持待重锚, 回来后在使能分支重取基准
+                        if (m.Slaves[arr[i].SlaveIndex].IsLost) { arr[i].GraceResetPending = true; continue; }
                         ref readonly var input = ref m.Slaves[arr[i].SlaveIndex].PDO.InputsMapping<PA_Input>();
                         arr[i].Base = input.PositionActualValue;
                         arr[i].CurrentTarget = input.PositionActualValue;
@@ -97,14 +121,21 @@ namespace Panasonic_ConveyorSync
                 // ② 推进主轴位置 (虚拟自增 / 编码器读数)
                 if (_encoderMode && _encoderAxisIndex >= 0 && _encoderAxisIndex < arr.Length)
                 {
-                    ref readonly var ein = ref m.Slaves[arr[_encoderAxisIndex].SlaveIndex].PDO.InputsMapping<PA_Input>();
-                    _masterPos = (long)ein.PositionActualValue - _encoderBase;
+                    var encSlave = m.Slaves[arr[_encoderAxisIndex].SlaveIndex];
+                    // 编码器主轴离线时冻结主轴位置 (不推进也不读): 读离线从站会抛 PdoInputStaleException 打断整周期;
+                    // 掉站由 50ms 侧的掉站报警 + 组停接手, 这里不臆造位置。
+                    if (!encSlave.IsLost)
+                    {
+                        ref readonly var ein = ref encSlave.PDO.InputsMapping<PA_Input>();
+                        _masterPos = (long)ein.PositionActualValue - _encoderBase;
+                    }
                 }
                 else
                 {
                     if (_syncRunning) _masterPos += _masterStep;
                     int jog = _jogMasterDir;
-                    if (jog != 0) _masterPos += jog * JOG_MASTER_STEP;
+                    if (jog != 0 && _loopCycleNs > 0)
+                        _masterPos += jog * Math.Max(1, (int)((long)JOG_MASTER_PPS * _loopCycleNs / 1000000000L));
                 }
                 long masterPos = _masterPos;
 
@@ -116,11 +147,25 @@ namespace Panasonic_ConveyorSync
                 UpdatePick(masterPos, out pickActive, out pickTravel);
 
                 // ⑤ 各轴 StepAxis (按角色: 主/从/抓取) + 快照 + 报警闩
+                // 防误报窗口按物理时间换算成本次总线周期下的拍数 (1ms 时 = 200 拍 / 50 拍, 换周期物理时间不变)
+                int graceCycles = GraceCycles;
+                int followErrCycles = FollowErrConsecCycles;
                 for (int i = 0; i < arr.Length; i++)
                 {
                     var a = arr[i];
-                    ref readonly var input = ref m.Slaves[a.SlaveIndex].PDO.InputsMapping<PA_Input>();
-                    ref var output = ref m.Slaves[a.SlaveIndex].PDO.OutputsMapping<PA_Output>();
+                    var slave = m.Slaves[a.SlaveIndex];
+                    // 掉线轴: 不读输入 (InputsMapping 对离线从站抛 PdoInputStaleException), 也不再写目标 ——
+                    // 一个离线从站不能打断整周期, 其余轴照常跟随; 恢复后由使能握手重新锚定 Base。
+                    if (slave.IsLost)
+                    {
+                        a.SnapDriveState = "离线";
+                        a.AlarmFollowError = false;
+                        a.AlarmDropEnable = false;
+                        a.FollowErrConsec = 0;
+                        continue;
+                    }
+                    ref readonly var input = ref slave.PDO.InputsMapping<PA_Input>();
+                    ref var output = ref slave.PDO.OutputsMapping<PA_Output>();
 
                     string role = ComputeRoleString(i);
                     a.SnapRole = role;
@@ -130,7 +175,9 @@ namespace Panasonic_ConveyorSync
                     a.SnapStatusWord = sw;
                     int actPos = input.PositionActualValue;
                     a.SnapActualPosition = actPos;
-                    a.SnapActualVelocity = ClampToInt((long)(actPos - a.PrevActualPos) * 1000);   // 估算 脉冲/秒 (dt=1ms; 松下默认 PDO 无速度对象; long 防溢出)
+                    a.SnapActualVelocity = _loopCycleNs > 0
+                        ? ClampToInt(((long)actPos - a.PrevActualPos) * 1000000000L / _loopCycleNs)   // 估算 脉冲/秒 (按实际总线周期换算; 松下默认 PDO 无速度对象; long 防溢出)
+                        : 0;
                     a.PrevActualPos = actPos;
                     a.SnapErrorCode = input.ErrorCode;
                     a.SnapDriveState = ParseDriveState(sw);
@@ -141,7 +188,7 @@ namespace Panasonic_ConveyorSync
                     bool eligibleNow = a.ServoEnabled && IsOperationEnabled(sw) && a.Ratio > 0 && !a.FaultReset && role != "主";
                     if (!eligibleNow) { a.SyncStartCycle = 0; a.FollowErrConsec = 0; }
                     else if (a.SyncStartCycle == 0 || a.GraceResetPending) { a.SyncStartCycle = _pdoCycle; a.GraceResetPending = false; a.FollowErrConsec = 0; }
-                    bool pastGrace = eligibleNow && a.SyncStartCycle != 0 && (_pdoCycle - a.SyncStartCycle) >= GRACE_CYCLES;
+                    bool pastGrace = eligibleNow && a.SyncStartCycle != 0 && (_pdoCycle - a.SyncStartCycle) >= graceCycles;
                     a.SyncEligible = pastGrace;
                     if (pastGrace) a.WasEligible = true;
 
@@ -151,7 +198,7 @@ namespace Panasonic_ConveyorSync
 
                     if (pastGrace)
                     {
-                        if (Math.Abs(fe) > effLimit) { if (++a.FollowErrConsec >= FE_CONSEC_N) a.AlarmFollowError = true; }
+                        if (Math.Abs(fe) > effLimit) { if (++a.FollowErrConsec >= followErrCycles) a.AlarmFollowError = true; }
                         else { a.FollowErrConsec = 0; a.AlarmFollowError = false; }
                     }
                     else a.AlarmFollowError = false;
@@ -191,7 +238,7 @@ namespace Panasonic_ConveyorSync
             if (_demoAuto && _syncRunning)
             {
                 if (!_demoWasOn) { _demoWasOn = true; _lastAutoInjectMasterPos = masterPos; }
-                if (Math.Abs((masterPos - _lastAutoInjectMasterPos) * 360.0 / PULSES_PER_REV) >= _demoIntervalDeg)
+                if (_masterCprKnown && Math.Abs((masterPos - _lastAutoInjectMasterPos) * 360.0 / _masterCpr) >= _demoIntervalDeg)
                 {
                     lock (_prodLock)
                         _products.Add(new Product { Id = _nextProductId++, Source = "演示", CaptureMasterPos = masterPos, Travel = 0, Zone = ZoneState.未到 });
@@ -203,7 +250,9 @@ namespace Panasonic_ConveyorSync
             // 真实光电接收: 在 probe 轴上按"捕获源"读传感器 —— ① Touch Probe 硬件锁存 / ② 数字输入 DI。
             // (虚拟模式默认轴0, 编码器模式用编码器轴; 现场把光电接到该驱动对应输入)
             int probeIdx = _encoderMode ? _encoderAxisIndex : 0;
-            if (probeIdx >= 0 && probeIdx < arr.Length)
+            // 探针轴离线时跳过本周期捕获: 读离线从站输入会抛 PdoInputStaleException 打断整周期;
+            // 掉站另有报警/组停接手, 这里不拿掉站前最后一帧冒充当前光电状态。
+            if (probeIdx >= 0 && probeIdx < arr.Length && !m.Slaves[arr[probeIdx].SlaveIndex].IsLost)
             {
                 var pa = arr[probeIdx];
                 ref readonly var pin = ref m.Slaves[pa.SlaveIndex].PDO.InputsMapping<PA_Input>();
@@ -232,7 +281,7 @@ namespace Panasonic_ConveyorSync
                 }
                 else
                 {
-                    // ② 数字输入 DI (光电接驱动任意 SI, 反映在 0x60FD; 软件每 1ms 边沿检测, 接线随意, ~1ms 抖动)
+                    // ② 数字输入 DI (光电接驱动任意 SI, 反映在 0x60FD; 软件每总线周期边沿检测, 接线随意, 抖动≈1 个总线周期)
                     if (pout.TouchProbeFunction != 0) pout.TouchProbeFunction = 0;
                     pa.ProbeState = 0;
                     bool high = ((pin.DigitalInputs >> _diBit) & 1u) != 0;
@@ -251,11 +300,16 @@ namespace Panasonic_ConveyorSync
                 foreach (var p in _products)
                 {
                     p.Travel = masterPos - p.CaptureMasterPos;
-                    double deg = p.Travel * 360.0 / PULSES_PER_REV;
+                    // 角度换算必须用实读 CPR; 未知 → 区域判"未知" (不拿固定 2^23 猜值乱判未到/在区)
                     if (p.Picked) p.Zone = ZoneState.已过;
-                    else if (deg < _zoneFromDeg) p.Zone = ZoneState.未到;
-                    else if (deg <= _zoneToDeg) p.Zone = ZoneState.在区;
-                    else p.Zone = ZoneState.已过;
+                    else if (!_masterCprKnown) p.Zone = ZoneState.未知;
+                    else
+                    {
+                        double deg = p.Travel * 360.0 / _masterCpr;
+                        if (deg < _zoneFromDeg) p.Zone = ZoneState.未到;
+                        else if (deg <= _zoneToDeg) p.Zone = ZoneState.在区;
+                        else p.Zone = ZoneState.已过;
+                    }
                 }
         }
 
@@ -263,13 +317,15 @@ namespace Panasonic_ConveyorSync
         void UpdatePick(long masterPos, out bool pickActive, out long pickTravel)
         {
             pickActive = false; pickTravel = 0;
+            // CPR 未知 = 无法把脉冲行程换成角度 → 抓取区判定禁用 (不猜值, 不误触发飞行抓取)。
+            if (!_masterCprKnown) return;
             double from = _zoneFromDeg, to = _zoneToDeg;
             Product inZone = null;
             lock (_prodLock)
                 foreach (var p in _products)
                 {
                     if (p.Picked) continue;
-                    double deg = p.Travel * 360.0 / PULSES_PER_REV;
+                    double deg = p.Travel * 360.0 / _masterCpr;
                     if (deg >= from && deg <= to) { inZone = p; break; }
                 }
 
@@ -359,8 +415,11 @@ namespace Panasonic_ConveyorSync
                     bool enc = _encoderMode;
                     BeginInvoke(new Action(() =>
                     {
-                        lblMasterPos.Text = $"主轴位置: {masterPos * 360.0 / PULSES_PER_REV:F2}° ({masterPos})" +
-                            (enc ? "  [编码器]" : "") + (sync ? "  ● 同步中" : "");
+                        // 角度显示必须基于实读 CPR; 未知 → 只显示原始脉冲并标注, 不做兜底换算。
+                        lblMasterPos.Text = _masterCprKnown
+                            ? $"主轴位置: {masterPos * 360.0 / _masterCpr:F2}° ({masterPos})"
+                            : $"主轴位置: {masterPos} 脉冲 (CPR 未知)";
+                        lblMasterPos.Text += (enc ? "  [编码器]" : "") + (sync ? "  ● 同步中" : "");
                         lblMasterPos.ForeColor = sync ? Color.SeaGreen : Color.DimGray;
 
                         for (int i = 0; i < arr.Length && i < gridAxes.Rows.Count; i++)
@@ -368,11 +427,19 @@ namespace Panasonic_ConveyorSync
                             var a = arr[i];
                             ushort sw = a.SnapStatusWord;
                             var row = gridAxes.Rows[i];
+                            double cpr = a.CprKnown ? a.CountsPerRev : 0;
                             row.Cells[COL_ROLE].Value = a.SnapRole;
                             row.Cells[COL_STATE].Value = a.SnapDriveState;
                             row.Cells[COL_SW].Value = $"0x{sw:X4}";
-                            row.Cells[COL_ACTPOS].Value = $"{a.SnapActualPosition * 360.0 / PULSES_PER_REV:F2} ({a.SnapActualPosition})";
-                            row.Cells[COL_TGTPOS].Value = $"{a.SnapTargetPosition * 360.0 / PULSES_PER_REV:F2} ({a.SnapTargetPosition})";
+                            row.Cells[COL_ACTPOS].Value = cpr > 0
+                                ? $"{a.SnapActualPosition * 360.0 / cpr:F2} ({a.SnapActualPosition})"
+                                : $"{a.SnapActualPosition} (CPR 未知)";
+                            row.Cells[COL_TGTPOS].Value = cpr > 0
+                                ? $"{a.SnapTargetPosition * 360.0 / cpr:F2} ({a.SnapTargetPosition})"
+                                : "—";
+                            row.Cells[COL_CPR].Value = cpr > 0
+                                ? cpr.ToString("F0", CultureInfo.InvariantCulture) + " (实读)"
+                                : "未知";
                             row.Cells[COL_VEL].Value = a.SnapActualVelocity.ToString();
                             row.Cells[COL_ENABLED].Value = a.ServoEnabled ? "ON" : "off";
 
@@ -424,11 +491,19 @@ namespace Panasonic_ConveyorSync
                     else if (slave.SecondaryLinkBroken) alarmMgr.Raise(i, AlarmType.链路断, AlarmSeverity.Warning, "副链路断开");
                     else alarmMgr.Clear(i, AlarmType.链路断);
 
+                    // DC: 无 DC 能力的站不参与判定 (SDK 对 !HasDC 的 IsInSync 恒 false, 直接判会永久误报 DC失步);
+                    // 读取失败 (ReadFaulted) 时保持上一次结论, 不拿"读不到"冒充"已失步"。
                     var dc = slave.Diagnostics.DC;
-                    if (!dc.IsInSync) alarmMgr.Raise(i, AlarmType.DC失步, AlarmSeverity.Warning, $"DC偏差 {dc.SyncTimeDifference}ns");
-                    else alarmMgr.Clear(i, AlarmType.DC失步);
+                    if (!slave.HasDC || dc.IsInSync) alarmMgr.Clear(i, AlarmType.DC失步);
+                    else if (!dc.ReadFaulted)
+                        alarmMgr.Raise(i, AlarmType.DC失步, AlarmSeverity.Warning,
+                            $"DC偏差 {dc.SyncTimeDifference?.ToString() ?? "未知"}ns");
                 }
-                catch { /* master 正在关闭等 — 下个周期再来 */ }
+                catch (Exception ex)
+                {
+                    // master 正在关闭等 — 本拍读不到, 下个周期再来; 留痕不静默。
+                    System.Diagnostics.Debug.WriteLine($"[DetectAlarms] 轴{a.SlaveIndex + 1} 诊断读取失败: {ex.GetType().Name}: {ex.Message}");
+                }
             }
 
             if (m == null) return;
@@ -443,13 +518,19 @@ namespace Panasonic_ConveyorSync
                 ushort act = DarraEtherCAT.GetGroupActualWKC(m.MasterNumber, 1);
                 if (exp > 0 && act < exp)
                 {
+                    // WKC 易错点: 实测 < 期望 = 有从站没响应。报警并由 IsLost 逐轴定位;
+                    // 不要停 OP、不要改期望 WKC、不要去使能还在响应的轴。WKC=0 也不等于线缆断了。
                     _wkcMissConsec++;
                     var sev = _wkcMissConsec >= PDO_LOSS_FAULT ? AlarmSeverity.Fault : AlarmSeverity.Warning;
                     alarmMgr.Raise(-1, AlarmType.WKC短缺, sev, $"实测WKC {act} < 期望 {exp} (连续{_wkcMissConsec})");
                 }
                 else { _wkcMissConsec = 0; alarmMgr.Clear(-1, AlarmType.WKC短缺); }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                // 本拍不给 WKC 结论 (主站关闭 / 原生读取失败), 下个 50ms 周期再来; 不静默吞。
+                System.Diagnostics.Debug.WriteLine($"[DetectAlarms] WKC/链路读取失败: {ex.GetType().Name}: {ex.Message}");
+            }
         }
 
         void RaiseFault(int axis, AlarmType type, string msg)
@@ -541,8 +622,13 @@ namespace Panasonic_ConveyorSync
                 var row = gridProducts.Rows[r];
                 row.Cells[PCOL_ID].Value = p.Id.ToString();
                 row.Cells[PCOL_SRC].Value = p.Source;
-                row.Cells[PCOL_CAP].Value = (p.CaptureMasterPos * 360.0 / PULSES_PER_REV).ToString("F1");
-                row.Cells[PCOL_TRACK].Value = (p.Travel * 360.0 / PULSES_PER_REV).ToString("F1");
+                // CPR 未知 → 只显示原始脉冲并标注, 不做角度兜底换算。
+                row.Cells[PCOL_CAP].Value = _masterCprKnown
+                    ? (p.CaptureMasterPos * 360.0 / _masterCpr).ToString("F1", CultureInfo.InvariantCulture)
+                    : p.CaptureMasterPos.ToString(CultureInfo.InvariantCulture) + " (脉冲)";
+                row.Cells[PCOL_TRACK].Value = _masterCprKnown
+                    ? (p.Travel * 360.0 / _masterCpr).ToString("F1", CultureInfo.InvariantCulture)
+                    : p.Travel.ToString(CultureInfo.InvariantCulture) + " (脉冲)";
                 row.Cells[PCOL_ZONE].Value = p.Picked ? "已抓取" : p.Zone.ToString();
                 if (p.Picked) row.DefaultCellStyle.ForeColor = Color.Silver;
                 else if (p.Zone == ZoneState.在区) { row.DefaultCellStyle.BackColor = Color.FromArgb(255, 247, 205); row.DefaultCellStyle.ForeColor = Color.DarkGoldenrod; }
@@ -560,6 +646,17 @@ namespace Panasonic_ConveyorSync
             g.Clear(Color.White);
 
             if (!isRunning) { using (var f = new Font("Microsoft YaHei UI", 10F)) g.DrawString("未连接", f, Brushes.Silver, 12, 12); return; }
+
+            // CPR 未知 = 无法把脉冲行程换算成角度 → 角度视图/抓取区都不可用。不拿猜值画一条"看起来对"的带子。
+            double masterCpr = _masterCprKnown ? _masterCpr : 0;
+            if (masterCpr <= 0)
+            {
+                using (var f = new Font("Microsoft YaHei UI", 10F))
+                    g.DrawString("CPR 未知（驱动器 0x608F / 0x6091 未读到）", f, Brushes.Firebrick, 12, 12);
+                using (var f2 = new Font("Microsoft YaHei UI", 9F))
+                    g.DrawString("角度视图与抓取区判定已禁用；主从同步仍按脉冲域运行。", f2, Brushes.DimGray, 12, 36);
+                return;
+            }
 
             double from = _zoneFromDeg, to = _zoneToDeg;
             double maxDeg = Math.Max(to + 60, 360);
@@ -594,7 +691,7 @@ namespace Panasonic_ConveyorSync
             using (var sf = new Font("Microsoft YaHei UI", 7.5F))
                 foreach (var p in snap)
                 {
-                    double deg = p.Travel * 360.0 / PULSES_PER_REV;
+                    double deg = p.Travel * 360.0 / masterCpr;
                     if (deg < 0 || deg > maxDeg) continue;
                     int px = X(deg);
                     var col = p.Picked ? Color.Silver : (p.Zone == ZoneState.在区 ? Color.Goldenrod : Color.SteelBlue);
@@ -610,7 +707,7 @@ namespace Panasonic_ConveyorSync
                 lock (_prodLock)
                     foreach (var p in snap)
                         if (p.Id == _pickProductId) { travel = p.Travel; break; }
-                int px = X(travel * 360.0 / PULSES_PER_REV);
+                int px = X(travel * 360.0 / masterCpr);
                 var tri = new[] { new Point(px, beltY - beltH / 2 - 8), new Point(px - 7, beltY - beltH / 2 - 22), new Point(px + 7, beltY - beltH / 2 - 22) };
                 g.FillPolygon(Brushes.Firebrick, tri);
                 using (var f = new Font("Microsoft YaHei UI", 7.5F)) g.DrawString($"抓取轴(轴{_pickAxisIndex + 1})", f, Brushes.Firebrick, px - 24, beltY - beltH / 2 - 38);

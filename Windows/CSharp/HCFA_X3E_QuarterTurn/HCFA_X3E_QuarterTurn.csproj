@@ -1,0 +1,110 @@
+<Project Sdk="Microsoft.NET.Sdk.WindowsDesktop">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RootNamespace>HCFA_X3E_QuarterTurn</RootNamespace>
+    <AssemblyName>HCFA_X3E_QuarterTurn</AssemblyName>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <OutputPath>bin\x64\$(Configuration)\$(TargetFramework)\</OutputPath>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <!-- 由 version/sync-versions.ps1 从 CMake project VERSION 生成。 -->
+    <Version>2.13.16</Version>
+    <AssemblyVersion>2.13.16.0</AssemblyVersion>
+    <FileVersion>2.13.16.0</FileVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationHighDpiMode>DpiUnaware</ApplicationHighDpiMode>
+    <IsPackable>false</IsPackable>
+    <IsPublishable>false</IsPublishable>
+    <!-- 强名称密钥只在开发者本机存在（根 .gitignore 的 **/keys/*.snk 会排除它）。
+         密钥在才签名，clone 后缺密钥不签名仍可编译运行；不把任何私钥提交进仓库。 -->
+    <SignAssembly Condition="Exists('..\..\..\..\Darra_EtherCAT_ClassLibrary\CSharp\keys\Darra.SDK.CSharp.snk')">true</SignAssembly>
+    <AssemblyOriginatorKeyFile Condition="Exists('..\..\..\..\Darra_EtherCAT_ClassLibrary\CSharp\keys\Darra.SDK.CSharp.snk')">..\..\..\..\Darra_EtherCAT_ClassLibrary\CSharp\keys\Darra.SDK.CSharp.snk</AssemblyOriginatorKeyFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\Darra_EtherCAT_ClassLibrary\CSharp\Darra.SDK.CSharp.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Update="README.md">
+      <CopyToOutputDirectory>Never</CopyToOutputDirectory>
+      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
+    </None>
+    <None Update="EtherCATRestore\放置GUI导出的config.deni到这里.txt">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
+    </None>
+    <None Update="EtherCATRestore\**\*.deni">
+      <CopyToOutputDirectory>Never</CopyToOutputDirectory>
+      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
+  <Target Name="ValidateHcfaControlledBuildContract"
+          BeforeTargets="PrepareForBuild"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_HcfaExpectedOutputPath>bin\x64\$(Configuration)\$(TargetFramework)\</_HcfaExpectedOutputPath>
+      <_HcfaManifestPath Condition="'$(DarraCoreManifest)' != ''">$([System.IO.Path]::GetFullPath('$(DarraCoreManifest)'))</_HcfaManifestPath>
+      <_HcfaManifestDirectory Condition="Exists('$(_HcfaManifestPath)')">$([System.IO.Path]::GetDirectoryName('$(_HcfaManifestPath)'))</_HcfaManifestDirectory>
+      <_HcfaManifestCore Condition="'$(_HcfaManifestDirectory)' != ''">$([System.IO.Path]::Combine('$(_HcfaManifestDirectory)', 'Core', 'Darra.Core.dll'))</_HcfaManifestCore>
+      <_HcfaManifestText Condition="Exists('$(_HcfaManifestPath)')">$([System.IO.File]::ReadAllText('$(_HcfaManifestPath)'))</_HcfaManifestText>
+      <_HcfaManifestSchema>$([System.Text.RegularExpressions.Regex]::Match('$(_HcfaManifestText)', '&quot;schema&quot;\s*:\s*&quot;([^&quot;]+)&quot;').Groups[1].Value)</_HcfaManifestSchema>
+      <_HcfaManifestVersion>$([System.Text.RegularExpressions.Regex]::Match('$(_HcfaManifestText)', '&quot;package_version&quot;\s*:\s*&quot;([^&quot;]+)&quot;').Groups[1].Value)</_HcfaManifestVersion>
+      <_HcfaManifestChannel>$([System.Text.RegularExpressions.Regex]::Match('$(_HcfaManifestText)', '&quot;channel&quot;\s*:\s*&quot;([^&quot;]+)&quot;').Groups[1].Value)</_HcfaManifestChannel>
+      <_HcfaManifestCoreSha>$([System.Text.RegularExpressions.Regex]::Match('$(_HcfaManifestText)', '&quot;core_dll&quot;[\s\S]*?&quot;sha256&quot;\s*:\s*&quot;([A-Fa-f0-9]{64})&quot;').Groups[1].Value.ToUpperInvariant())</_HcfaManifestCoreSha>
+      <!-- 预期原生批次版本：默认取本次传入 manifest 的 package_version（换错批次必须红，见下方断言）。
+           需要显式钉住某一原生批次时传 /p:HcfaExpectedNativeBatchVersion=<x>；MSBuild 全局属性在项目内不可改，
+           故本默认赋值只在调用方未传时才生效，显式 pin 始终优先。 -->
+      <HcfaExpectedNativeBatchVersion Condition="'$(HcfaExpectedNativeBatchVersion)' == ''">$(_HcfaManifestVersion)</HcfaExpectedNativeBatchVersion>
+    </PropertyGroup>
+    <Error Condition="'$(Platform)' != 'x64'"
+           Text="HCFA X3E 案例只允许显式 /p:Platform=x64；拒绝 AnyCPU、x86 或未显式平台。" />
+    <Error Condition="'$(DarraCoreReleaseManifest)' != ''"
+           Text="DarraCoreReleaseManifest 是旧弱合同；HCFA X3E 案例只接受 DarraCoreManifest。" />
+    <Error Condition="'$(DarraCoreManifest)' == ''"
+           Text="HCFA X3E 案例缺少显式 Test/Formal Core manifest：必须传入 /p:DarraCoreManifest=&lt;manifest.json&gt;。" />
+    <Error Condition="!Exists('$(_HcfaManifestPath)')"
+           Text="HCFA X3E 案例 Core manifest 不存在：$(_HcfaManifestPath)。" />
+    <Error Condition="'$(_HcfaManifestSchema)' != 'darra.eth.sdk.native-manifest.v1'"
+           Text="HCFA X3E 案例 Core manifest schema 无效：$(_HcfaManifestSchema)。" />
+    <!-- SDK-only patch 下 SDK 包版本(Version) 与原生批次版本合法解耦：manifest.package_version 描述的是
+         原生批次(core_dll/driver_dll/signer 字节批次)，不是 SDK 包版本，故禁止拿 $(Version) 与它同批比较
+         (CONSISTENCY.md §九)。改为独立校验原生批次版本：换错批次仍会红，完整性判据不丢。 -->
+    <Error Condition="'$(_HcfaManifestVersion)' == '' Or '$(_HcfaManifestVersion)' != '$(HcfaExpectedNativeBatchVersion)'"
+           Text="HCFA X3E 案例原生批次版本不符：expected native batch=$(HcfaExpectedNativeBatchVersion) manifest=$(_HcfaManifestVersion)。" />
+    <Error Condition="'$(_HcfaManifestChannel)' != '$(DarraCoreChannel)'"
+           Text="HCFA X3E 案例 channel 与 Core manifest 不一致：requested=$(DarraCoreChannel) manifest=$(_HcfaManifestChannel)。" />
+    <Error Condition="'$(_HcfaManifestCoreSha)' == ''"
+           Text="HCFA X3E 案例 Core manifest 缺少有效 core_dll.sha256。" />
+    <Error Condition="!Exists('$(_HcfaManifestCore)')"
+           Text="HCFA X3E 案例找不到 manifest 同批签名 Core：$(_HcfaManifestCore)。" />
+    <GetFileHash Files="$(_HcfaManifestCore)" Algorithm="SHA256" Condition="Exists('$(_HcfaManifestCore)')">
+      <Output TaskParameter="Items" ItemName="_HcfaManifestCoreHash" />
+    </GetFileHash>
+    <Error Condition="Exists('$(_HcfaManifestCore)') And '%(_HcfaManifestCoreHash.FileHash)' != '$(_HcfaManifestCoreSha)'"
+           Text="HCFA X3E 案例签名 Core SHA 与 manifest 不一致：actual=%(_HcfaManifestCoreHash.FileHash) expected=$(_HcfaManifestCoreSha)。" />
+    <Error Condition="'$(DarraCoreChannel)' != 'Test' And '$(DarraCoreChannel)' != 'Formal'"
+           Text="HCFA X3E 案例必须显式传入 /p:DarraCoreChannel=Test 或 Formal。" />
+    <Error Condition="'$(OutputPath)' != '$(_HcfaExpectedOutputPath)'"
+           Text="HCFA X3E 案例输出路径必须唯一为 $(_HcfaExpectedOutputPath)，拒绝覆盖到旧 bin\Release 或其他目录；当前为 $(OutputPath)。" />
+  </Target>
+  <Target Name="StageHcfaManifestBoundCore"
+          AfterTargets="Build"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <Copy SourceFiles="$(_HcfaManifestCore)"
+          DestinationFiles="$(TargetDir)Darra.Core.dll"
+          SkipUnchangedFiles="true" />
+    <Delete Files="$(TargetDir)Darra.Core.dll.sha256" Condition="Exists('$(TargetDir)Darra.Core.dll.sha256')" />
+    <GetFileHash Files="$(TargetDir)Darra.Core.dll" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="_HcfaOutputCoreHash" />
+    </GetFileHash>
+    <Error Condition="'%(_HcfaOutputCoreHash.FileHash)' != '$(_HcfaManifestCoreSha)'"
+           Text="HCFA X3E 案例输出 Core SHA 与 manifest 不一致：actual=%(_HcfaOutputCoreHash.FileHash) expected=$(_HcfaManifestCoreSha)。" />
+    <Message Importance="high"
+             Text="HCFA X3E Core identity PASS: $(_HcfaManifestCoreSha) channel=$(DarraCoreChannel) manifest=$(_HcfaManifestPath)" />
+  </Target>
+</Project>

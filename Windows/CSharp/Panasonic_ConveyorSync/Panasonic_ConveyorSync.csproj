@@ -78,6 +78,17 @@
     <Compile Include="MainForm.Logic.cs">
       <DependentUpon>MainForm.cs</DependentUpon>
     </Compile>
+    <Compile Include="Ui\CardPanel.cs">
+      <SubType>Component</SubType>
+    </Compile>
+    <Compile Include="Ui\DpiLock.cs" />
+    <Compile Include="Ui\MainForm.Audit.cs">
+      <DependentUpon>MainForm.cs</DependentUpon>
+    </Compile>
+    <Compile Include="Ui\MainForm.Layout.cs">
+      <DependentUpon>MainForm.cs</DependentUpon>
+    </Compile>
+    <Compile Include="Ui\UiStyles.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
@@ -88,7 +99,7 @@
   </ItemGroup>
   <!-- SDK: NuGet.org 在线包 Darra.EtherCAT (含 native Darra.Core.dll) -->
   <ItemGroup>
-    <PackageReference Include="Darra.EtherCAT.Master" Version="2.9.140" />
+    <PackageReference Include="Darra.EtherCAT.Master" Version="2.13.16" />
   </ItemGroup>
   <!-- EtherCATRestore 导出项目 (单一配置, 松下 A6B 默认 PDO) - 通配符自动包含, 排除 obj/bin -->
   <ItemGroup>

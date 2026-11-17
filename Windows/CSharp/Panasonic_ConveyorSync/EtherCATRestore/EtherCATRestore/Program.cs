@@ -75,8 +75,8 @@ namespace EtherCATRestore
                     Console.WriteLine($"[状态] 主站: {e.OldState} → {e.NewState}");
                 master.Events.SlaveStateChanged += (masterIdx, slaveIdx, oldState, newState) =>
                     Console.WriteLine($"[状态] 从站{slaveIdx}: {oldState} → {newState}");
-                master.Events.EmergencyEvent += (masterIdx, slaveIdx, code, reg, b1, w1, w2) =>
-                    Console.WriteLine($"[紧急] 从站{slaveIdx} 错误码: 0x{code:X4} 寄存器: 0x{reg:X4}");
+                master.Events.EmergencyEventDetailed += (s, e) =>
+                    Console.WriteLine($"[紧急] 从站{e.SlaveIndex} 错误码: 0x{e.ErrorCode:X4} 寄存器: 0x{e.ErrorReg:X4}");
                 master.Events.SlaveOffline += (slaveIdx) =>
                     Console.WriteLine($"[离线] 从站{slaveIdx} 已断开");
                 master.Events.SlaveOnline += (slaveIdx) =>
@@ -113,7 +113,14 @@ namespace EtherCATRestore
                         tick = 0;
                         for (int i = 0; i < n; i++)
                         {
-                            ref readonly var input = ref master.Slaves[i].PDO.InputsMapping<PA_Input>();
+                            // 离线从站不读输入: InputsMapping 抛 PdoInputStaleException (不交出掉站前最后一帧)
+                            var slave = master.Slaves[i];
+                            if (slave.IsLost)
+                            {
+                                Console.WriteLine($"  轴{i + 1}: 离线 (IsLost)");
+                                continue;
+                            }
+                            ref readonly var input = ref slave.PDO.InputsMapping<PA_Input>();
                             Console.WriteLine($"  轴{i + 1}: SW=0x{input.StatusWord:X4} Err=0x{input.ErrorCode:X4} Pos={input.PositionActualValue}");
                         }
                     }
@@ -129,7 +136,9 @@ namespace EtherCATRestore
             }
             finally
             {
-                master?.Stop();
+                // Stop 返回 false = 未能回到 PreOp (不抛异常), 如实打一条再继续 Close
+                if (master != null && !master.Stop())
+                    Console.WriteLine("[收尾] Stop 未回到 PreOp (返回 false) — 继续 Close");
                 master?.Close();
                 master?.Dispose();
                 Console.WriteLine("主站已关闭");

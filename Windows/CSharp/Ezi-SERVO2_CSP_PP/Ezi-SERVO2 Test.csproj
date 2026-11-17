@@ -11,9 +11,12 @@
     <AssemblyName>Darra_EtherCAT_Test</AssemblyName>
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
+    <!-- 旧式(非 SDK)工程 + PackageReference 必须显式声明还原风格, 否则包能还原但编译资产
+         不进引用集, 表现为 CS0246 "未能找到类型或命名空间". -->
+    <RestoreProjectStyle>PackageReference</RestoreProjectStyle>
     <FileAlignment>512</FileAlignment>
   </PropertyGroup>
-  <!-- x64 閰嶇疆 -->
+  <!-- x64 配置 -->
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|x64' ">
     <PlatformTarget>x64</PlatformTarget>
     <DebugSymbols>true</DebugSymbols>
@@ -36,7 +39,7 @@
     <WarningLevel>4</WarningLevel>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
-  <!-- AnyCPU 閰嶇疆 -->
+  <!-- AnyCPU 配置 -->
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
     <PlatformTarget>x64</PlatformTarget>
     <DebugSymbols>true</DebugSymbols>
@@ -77,23 +80,36 @@
     </Compile>
     <Compile Include="Program.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
+    <Compile Include="Ui\CardPanel.cs" />
+    <Compile Include="Ui\UiStyles.cs" />
+    <Compile Include="Ui\MainForm.Layout.cs">
+      <DependentUpon>MainForm.cs</DependentUpon>
+    </Compile>
+    <Compile Include="Ui\MainForm.Audit.cs">
+      <DependentUpon>MainForm.cs</DependentUpon>
+    </Compile>
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="MainForm.resx">
       <DependentUpon>MainForm.cs</DependentUpon>
     </EmbeddedResource>
   </ItemGroup>
-  <!-- SDK: NuGet.org 鍦ㄧ嚎鍖?Darra.EtherCAT (鍚?native Darra.Core.dll) -->
+  <!-- SDK: NuGet.org 在线包 Darra.EtherCAT (含 native Darra.Core.dll) -->
   <ItemGroup>
-    <PackageReference Include="Darra.EtherCAT.Master" Version="2.9.140" />
+    <PackageReference Include="Darra.EtherCAT.Master" Version="2.13.16" />
   </ItemGroup>
-  <!-- EtherCATRestore 瀵煎嚭椤圭洰 (CSP + PP) - 閫氶厤绗﹁嚜鍔ㄥ寘鍚紝鎺掗櫎 obj/bin -->
+  <!-- EtherCATRestore 导出项目 (CSP + PP) - 通配符自动包含，排除 obj/bin -->
   <ItemGroup>
     <None Include="EtherCATRestore\**\*.*" Exclude="EtherCATRestore\**\obj\**;EtherCATRestore\**\bin\**">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Link>%(RecursiveDir)%(Filename)%(Extension)</Link>
     </None>
     <None Include="README.md" />
+    <!-- 位置单位手动配置 (第2级降级): 复制到 exe 同目录, 运行时按需填写 countsPerRev。
+         Condition=Exists: 文件缺失时不产生拷贝项, 避免 MSB3030 把构建打断。 -->
+    <None Include="ezi_axis.json" Condition="Exists('ezi_axis.json')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
   <ItemGroup>
     <Folder Include="CSP\EtherCATRestore\lib\" />
